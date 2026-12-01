@@ -512,6 +512,38 @@ def delete_old_activity_logs(
         )
 
 
+def _build_price_update_data(price_data: dict) -> dict:
+    """Normalize a product price payload and sync legacy Gujarat tier columns."""
+    update_data: dict = {}
+    for field in (
+        "standard_rate", "rate_gujarat", "rate_maharashtra", "rate_mp",
+        "rate_gujarat_sabhasad", "rate_gujarat_mantri",
+        "rate_gujarat_distributor", "rate_gujarat_field_officer",
+        "rate_maharashtra_sabhasad", "rate_maharashtra_mantri",
+        "rate_mp_sabhasad", "rate_mp_mantri",
+    ):
+        if price_data.get(field) is not None:
+            update_data[field] = price_data[field]
+
+    custom_rates = price_data.get("custom_rates")
+    if custom_rates is not None:
+        update_data["custom_rates"] = custom_rates
+        if isinstance(custom_rates, dict):
+            guj_rates = next(
+                (v for k, v in custom_rates.items() if k.strip().lower() == "gujarat" and isinstance(v, dict)),
+                None,
+            )
+            if guj_rates:
+                for k, val in guj_rates.items():
+                    kl = k.strip().lower()
+                    if kl == "mantri" and val is not None:
+                        update_data.setdefault("rate_gujarat_mantri", float(val))
+                    elif kl == "sabhasad" and val is not None:
+                        update_data.setdefault("rate_gujarat_sabhasad", float(val))
+
+    return update_data
+
+
 @router.put("/update-product-price/{product_id}", dependencies=[Depends(verify_permission("manage_pricing"))])
 def update_product_price(
     product_id: int,
@@ -520,37 +552,11 @@ def update_product_price(
     db: SupabaseClient = Depends(get_db),
 ):
     """
-    Update the default price for a product
-    Only accessible by admin users
+    Update the default and category prices for a product.
+    Only accessible by admin users.
     """
     try:
-        standard_rate = price_data.get("standard_rate")
-        rate_gujarat = price_data.get("rate_gujarat")
-        rate_maharashtra = price_data.get("rate_maharashtra")
-        rate_mp = price_data.get("rate_mp")
-        custom_rates = price_data.get("custom_rates")
-
-        update_data = {}
-        if standard_rate is not None:
-            update_data["standard_rate"] = standard_rate
-        if rate_gujarat is not None:
-             update_data["rate_gujarat"] = rate_gujarat
-        if rate_maharashtra is not None:
-             update_data["rate_maharashtra"] = rate_maharashtra
-        if custom_rates is not None:
-             update_data["custom_rates"] = custom_rates
-             # Keep standard_rate in sync with custom_rates so the price is
-             # consistent everywhere (admin module, Take Order, Invoice, etc.)
-             if standard_rate is None and isinstance(custom_rates, dict):
-                 # Pick the first non-zero value from any region/category as standard_rate
-                 for _region_rates in custom_rates.values():
-                     if isinstance(_region_rates, dict):
-                         for _rate in _region_rates.values():
-                             if _rate and float(_rate) > 0:
-                                 update_data.setdefault("standard_rate", float(_rate))
-                                 break
-                     if "standard_rate" in update_data:
-                         break
+        update_data = _build_price_update_data(price_data)
 
         if not update_data:
              raise HTTPException(
@@ -633,25 +639,7 @@ def update_product_prices_bulk(
 
         for update in updates:
             product_id = update.get("product_id")
-            
-            update_data = {}
-            if "standard_rate" in update: update_data["standard_rate"] = update["standard_rate"]
-            if "rate_gujarat" in update: update_data["rate_gujarat"] = update["rate_gujarat"]
-            if "rate_maharashtra" in update: update_data["rate_maharashtra"] = update["rate_maharashtra"]
-            if "rate_mp" in update: update_data["rate_mp"] = update["rate_mp"]
-
-            if "custom_rates" in update:
-                update_data["custom_rates"] = update["custom_rates"]
-                # Sync standard_rate with custom_rates when not explicitly provided
-                if "standard_rate" not in update_data and isinstance(update["custom_rates"], dict):
-                    for _region_rates in update["custom_rates"].values():
-                        if isinstance(_region_rates, dict):
-                            for _rate in _region_rates.values():
-                                if _rate and float(_rate) > 0:
-                                    update_data.setdefault("standard_rate", float(_rate))
-                                    break
-                        if "standard_rate" in update_data:
-                            break
+            update_data = _build_price_update_data(update)
 
             if product_id is None or not update_data:
                 errors.append(f"Invalid update data: {update}")

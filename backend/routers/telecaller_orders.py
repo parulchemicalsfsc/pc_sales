@@ -343,7 +343,7 @@ def approve_telecaller_order(
         total_amount = 0.0
         total_liters = 0.0
 
-        products_resp = db.table("products").select("product_id, capacity_ltr, standard_rate, custom_rates").execute()
+        products_resp = db.table("products").select("product_id, capacity_ltr, standard_rate, custom_rates, rate_gujarat_mantri, rate_gujarat_sabhasad").execute()
         products_dict = {p["product_id"]: p for p in (products_resp.data or [])}
 
         for p in products:
@@ -359,7 +359,15 @@ def approve_telecaller_order(
                     except Exception:
                         c_rates = {}
                 cat_key = "Mantri" if (customer_type or "").lower() in ("mantri", "distributor") else "Sabhasad"
-                rate = (c_rates.get("Gujarat", {}) if isinstance(c_rates, dict) else {}).get(cat_key) or prod_data.get("standard_rate", 0)
+                guj_rates = {}
+                if isinstance(c_rates, dict):
+                    guj_rates = next((v for k, v in c_rates.items() if k.strip().lower() == "gujarat" and isinstance(v, dict)), {})
+                tier_col = "rate_gujarat_mantri" if cat_key == "Mantri" else "rate_gujarat_sabhasad"
+                rate = (
+                    next((v for k, v in guj_rates.items() if k.strip().lower() == cat_key.lower()), None)
+                    or prod_data.get(tier_col)
+                    or prod_data.get("standard_rate", 0)
+                )
 
             amount = p.get("amount") or (qty * rate)
             if not pid or qty <= 0 or rate <= 0:

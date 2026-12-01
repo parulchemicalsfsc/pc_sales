@@ -2937,7 +2937,7 @@ export default function CallingList() {
           Take Order
           {activeItem && (
             <Typography variant="body2" sx={{ color: "text.secondary", fontWeight: 400 }}>
-              {activeItem.name} · {activeItem.mobile} · {activeItem.village}
+              {activeItem.name} · {activeItem.mobile} · {activeItem.village} · Tier: {role === "sales_manager" ? "Mantri" : (activeItem.customer_type || "Sabhasad")}
             </Typography>
           )}
         </DialogTitle>
@@ -2956,7 +2956,9 @@ export default function CallingList() {
                         onChange={(e) => {
                           const pid = Number(e.target.value);
                           const prod = productsList.find((p: any) => p.product_id === pid);
-                          const rate = Number(prod?.standard_rate) || 0;
+                          const targetRegion = activeItem?.state || "Gujarat";
+                          const targetCategory = role === "sales_manager" ? "Mantri" : (activeItem?.customer_type || "Sabhasad");
+                          const rate = getProductRate(prod, targetRegion, targetCategory);
                           const newItems = [...orderItems];
                           newItems[idx] = { ...newItems[idx], product_id: pid, product_name: prod?.product_name || "", rate, amount: newItems[idx].quantity * rate };
                           setOrderItems(newItems);

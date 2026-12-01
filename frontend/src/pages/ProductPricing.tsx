@@ -40,6 +40,7 @@ import { PERMISSIONS } from "../config/permissions";
 import { useTranslation } from "../hooks/useTranslation";
 import axios from "axios";
 import { useNavigate } from "react-router-dom";
+import { getProductRate, parseCustomRates } from "../utils/pricing";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
 
@@ -170,14 +171,25 @@ export default function ProductPricing() {
     const handleEdit = (product: Product) => {
         setEditMode({ ...editMode, [product.product_id]: true });
 
-        // Deep copy custom_rates to allow editing
-        const customRatesCopy = product.custom_rates ? JSON.parse(JSON.stringify(product.custom_rates)) : {};
+        // Deep copy custom_rates to allow editing per region & category
+        const customRatesCopy = parseCustomRates(product.custom_rates);
+        const cloned = JSON.parse(JSON.stringify(customRatesCopy));
+        const regionKey = selectedRegion || "Gujarat";
+        if (!cloned[regionKey]) cloned[regionKey] = {};
+
+        // Ensure current region has baseline Mantri & Sabhasad entries visible for editing
+        if (cloned[regionKey].Mantri === undefined) {
+            cloned[regionKey].Mantri = getProductRate(product, regionKey, "Mantri");
+        }
+        if (cloned[regionKey].Sabhasad === undefined) {
+            cloned[regionKey].Sabhasad = getProductRate(product, regionKey, "Sabhasad");
+        }
 
         setEditingPrices({
             ...editingPrices,
             [product.product_id]: {
                 standard_rate: product.standard_rate || 0,
-                custom_rates: customRatesCopy,
+                custom_rates: cloned,
             },
         });
     };
@@ -191,24 +203,34 @@ export default function ProductPricing() {
         setEditingPrices(newEditingPrices);
     };
 
-    const handlePriceChange = (productId: number, val: string) => {
+    const handleCategoryPriceChange = (productId: number, categoryName: string, val: string) => {
         const numValue = parseFloat(val) || 0;
-
-        // standard_rate is the single source of truth — update it directly.
-        // custom_rates is also kept in sync for any legacy/advanced lookups.
+        const regionKey = selectedRegion || "Gujarat";
         const currentPrices = editingPrices[productId] || { custom_rates: {} };
-        const rates = currentPrices.custom_rates || {};
-        if (!rates[selectedRegion]) rates[selectedRegion] = {};
-        rates[selectedRegion][selectedCategory] = numValue;
+        const rates = { ...(currentPrices.custom_rates || {}) };
+        rates[regionKey] = { ...(rates[regionKey] || {}), [categoryName]: numValue };
+
+        // Keep standard_rate aligned with Gujarat Mantri (company price) when editing Mantri
+        const nextStandardRate =
+            regionKey.toLowerCase() === "gujarat" && categoryName.toLowerCase() === "mantri"
+                ? numValue
+                : currentPrices.standard_rate;
 
         setEditingPrices({
             ...editingPrices,
             [productId]: {
                 ...currentPrices,
-                standard_rate: numValue,   // ← primary source used everywhere
-                custom_rates: rates,       // ← kept for backward compatibility
+                standard_rate: nextStandardRate,
+                custom_rates: rates,
             },
         });
+    };
+
+    const getEditedCategoryPrice = (product: Product, categoryName: string): number => {
+        const regionKey = selectedRegion || "Gujarat";
+        const editedVal = editingPrices[product.product_id]?.custom_rates?.[regionKey]?.[categoryName];
+        if (editedVal !== undefined) return Number(editedVal) || 0;
+        return getProductRate(product, regionKey, categoryName);
     };
 
     const handleSave = async (product: Product) => {
@@ -315,7 +337,13 @@ export default function ProductPricing() {
                 return;
             }
 
-            await axios.post(`${API_BASE_URL}/api/products/`, newProduct, {
+            const mantriInit = parseCustomRates(newProduct.custom_rates)?.[selectedRegion || "Gujarat"]?.Mantri;
+            const payload = {
+                ...newProduct,
+                standard_rate: newProduct.standard_rate || mantriInit || 0,
+            };
+
+            await axios.post(`${API_BASE_URL}/api/products/`, payload, {
                 headers: { "x-user-email": user?.email },
             });
 
@@ -534,8 +562,16 @@ export default function ProductPricing() {
                     </Typography>
 
                     {loading ? (
-                        <TableSkeleton rows={10} columns={7} />
-                    ) : (
+                        <TableSkeleton rows={10} columns={8} />
+                    ) : (() => {
+                        const activeRegion = selectedRegion || "Gujarat";
+                        const showExtraCategory =
+                            !!selectedCategory &&
+                            selectedCategory.trim().toLowerCase() !== "mantri" &&
+                            selectedCategory.trim().toLowerCase() !== "sabhasad";
+                        const colSpan = showExtraCategory ? 8 : 7;
+
+                        return (
                         <TableContainer>
                             <Table>
                                 <TableHead>
@@ -543,10 +579,11 @@ export default function ProductPricing() {
                                         <TableCell sx={{ fontWeight: 600 }}>{t("pricing.productName", "Product Name")}</TableCell>
                                         <TableCell sx={{ fontWeight: 600 }}>{t("pricing.packingType", "Packing Type")}</TableCell>
                                         <TableCell sx={{ fontWeight: 600 }}>{t("pricing.capacityLtr", "Capacity (Ltr)")}</TableCell>
-                                        <TableCell sx={{ fontWeight: 600 }}>{t("pricing.category", "Category")}</TableCell>
-                                        <TableCell sx={{ fontWeight: 600 }}>
-                                            Standard Rate
-                                        </TableCell>
+                                        <TableCell sx={{ fontWeight: 600 }}>Mantri (Company Price)</TableCell>
+                                        <TableCell sx={{ fontWeight: 600 }}>Sabhasad (Selling Price)</TableCell>
+                                        {showExtraCategory && (
+                                            <TableCell sx={{ fontWeight: 600 }}>{selectedCategory} Rate ({activeRegion})</TableCell>
+                                        )}
                                         <TableCell sx={{ fontWeight: 600 }}>{t("userMgmt.status", "Status")}</TableCell>
                                         <TableCell sx={{ fontWeight: 600 }}>Actions</TableCell>
                                     </TableRow>
@@ -554,38 +591,76 @@ export default function ProductPricing() {
                                 <TableBody>
                                     {products.length === 0 ? (
                                         <TableRow>
-                                            <TableCell colSpan={7} align="center" sx={{ py: 4 }}>
+                                            <TableCell colSpan={colSpan} align="center" sx={{ py: 4 }}>
                                                 <Typography color="text.secondary">No products found</Typography>
                                             </TableCell>
                                         </TableRow>
                                     ) : (
                                         products.map((product) => {
-                                            // Always show standard_rate — the single source of truth
-                                            const displayPrice = product.standard_rate || 0;
+                                            const mantriPrice = getProductRate(product, activeRegion, "Mantri");
+                                            const sabhasadPrice = getProductRate(product, activeRegion, "Sabhasad");
+                                            const extraPrice = showExtraCategory
+                                                ? getProductRate(product, activeRegion, selectedCategory)
+                                                : 0;
 
                                             return (
                                                 <TableRow key={product.product_id} hover sx={{ "&:hover": { bgcolor: "action.hover" } }}>
                                                     <TableCell><Typography variant="body2" sx={{ fontWeight: 500 }}>{product.product_name}</Typography></TableCell>
                                                     <TableCell><Typography variant="body2">{product.packing_type || "-"}</Typography></TableCell>
                                                     <TableCell><Typography variant="body2">{product.capacity_ltr || "-"}</Typography></TableCell>
-                                                    <TableCell><Typography variant="body2">{product.category || "-"}</Typography></TableCell>
 
                                                     <TableCell>
                                                         {editMode[product.product_id] ? (
                                                             <TextField
                                                                 size="small"
                                                                 type="number"
-                                                                value={editingPrices[product.product_id]?.standard_rate ?? displayPrice}
-                                                                onChange={(e) => handlePriceChange(product.product_id, e.target.value)}
+                                                                value={getEditedCategoryPrice(product, "Mantri")}
+                                                                onChange={(e) => handleCategoryPriceChange(product.product_id, "Mantri", e.target.value)}
                                                                 InputProps={{ startAdornment: <InputAdornment position="start">₹</InputAdornment> }}
-                                                                sx={{ width: 100 }}
+                                                                sx={{ width: 110 }}
                                                             />
                                                         ) : (
-                                                            <Typography variant="body2">
-                                                                ₹{displayPrice.toFixed(2)}
+                                                            <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                                                                ₹{mantriPrice.toFixed(2)}
                                                             </Typography>
                                                         )}
                                                     </TableCell>
+
+                                                    <TableCell>
+                                                        {editMode[product.product_id] ? (
+                                                            <TextField
+                                                                size="small"
+                                                                type="number"
+                                                                value={getEditedCategoryPrice(product, "Sabhasad")}
+                                                                onChange={(e) => handleCategoryPriceChange(product.product_id, "Sabhasad", e.target.value)}
+                                                                InputProps={{ startAdornment: <InputAdornment position="start">₹</InputAdornment> }}
+                                                                sx={{ width: 110 }}
+                                                            />
+                                                        ) : (
+                                                            <Typography variant="body2" sx={{ fontWeight: 600, color: "primary.main" }}>
+                                                                ₹{sabhasadPrice.toFixed(2)}
+                                                            </Typography>
+                                                        )}
+                                                    </TableCell>
+
+                                                    {showExtraCategory && (
+                                                        <TableCell>
+                                                            {editMode[product.product_id] ? (
+                                                                <TextField
+                                                                    size="small"
+                                                                    type="number"
+                                                                    value={getEditedCategoryPrice(product, selectedCategory)}
+                                                                    onChange={(e) => handleCategoryPriceChange(product.product_id, selectedCategory, e.target.value)}
+                                                                    InputProps={{ startAdornment: <InputAdornment position="start">₹</InputAdornment> }}
+                                                                    sx={{ width: 110 }}
+                                                                />
+                                                            ) : (
+                                                                <Typography variant="body2">
+                                                                    ₹{extraPrice.toFixed(2)}
+                                                                </Typography>
+                                                            )}
+                                                        </TableCell>
+                                                    )}
 
                                                     <TableCell>
                                                         <Typography variant="caption" sx={{
@@ -616,7 +691,8 @@ export default function ProductPricing() {
                                 </TableBody>
                             </Table>
                         </TableContainer>
-                    )}
+                        );
+                    })()}
                 </CardContent>
             </Card>
 
@@ -658,7 +734,43 @@ export default function ProductPricing() {
                             <Grid item xs={12} md={6}><TextField fullWidth label="Category" value={newProduct.category} onChange={(e) => handleAddChange("category", e.target.value)} /></Grid>
                             <Grid item xs={12} md={6}><TextField fullWidth label="Packing Type" value={newProduct.packing_type} onChange={(e) => handleAddChange("packing_type", e.target.value)} /></Grid>
                             <Grid item xs={12} md={6}><TextField fullWidth label="Capacity (Ltr)" type="number" value={newProduct.capacity_ltr} onChange={(e) => handleAddChange("capacity_ltr", parseFloat(e.target.value))} /></Grid>
-                            <Grid item xs={12} md={6}><TextField fullWidth label="Standard Rate" type="number" value={newProduct.standard_rate} onChange={(e) => { const rat = parseFloat(e.target.value); setNewProduct(prev => ({ ...prev, standard_rate: rat })); }} InputProps={{ startAdornment: <InputAdornment position="start">₹</InputAdornment> }} /></Grid>
+                            <Grid item xs={12} md={6}><TextField fullWidth label="Standard Rate" type="number" value={newProduct.standard_rate} onChange={(e) => { const rat = parseFloat(e.target.value) || 0; setNewProduct(prev => ({ ...prev, standard_rate: rat })); }} InputProps={{ startAdornment: <InputAdornment position="start">₹</InputAdornment> }} /></Grid>
+                            <Grid item xs={12} md={6}>
+                                <TextField
+                                    fullWidth
+                                    label={`Mantri (Company Price - ${selectedRegion || "Gujarat"})`}
+                                    type="number"
+                                    value={parseCustomRates(newProduct.custom_rates)?.[selectedRegion || "Gujarat"]?.Mantri ?? ""}
+                                    onChange={(e) => {
+                                        const val = parseFloat(e.target.value) || 0;
+                                        const reg = selectedRegion || "Gujarat";
+                                        const cr = parseCustomRates(newProduct.custom_rates);
+                                        setNewProduct(prev => ({
+                                            ...prev,
+                                            custom_rates: { ...cr, [reg]: { ...(cr[reg] || {}), Mantri: val } },
+                                        }));
+                                    }}
+                                    InputProps={{ startAdornment: <InputAdornment position="start">₹</InputAdornment> }}
+                                />
+                            </Grid>
+                            <Grid item xs={12} md={6}>
+                                <TextField
+                                    fullWidth
+                                    label={`Sabhasad (Selling Price - ${selectedRegion || "Gujarat"})`}
+                                    type="number"
+                                    value={parseCustomRates(newProduct.custom_rates)?.[selectedRegion || "Gujarat"]?.Sabhasad ?? ""}
+                                    onChange={(e) => {
+                                        const val = parseFloat(e.target.value) || 0;
+                                        const reg = selectedRegion || "Gujarat";
+                                        const cr = parseCustomRates(newProduct.custom_rates);
+                                        setNewProduct(prev => ({
+                                            ...prev,
+                                            custom_rates: { ...cr, [reg]: { ...(cr[reg] || {}), Sabhasad: val } },
+                                        }));
+                                    }}
+                                    InputProps={{ startAdornment: <InputAdornment position="start">₹</InputAdornment> }}
+                                />
+                            </Grid>
                         </Grid>
                     </Box>
                 </DialogContent>
