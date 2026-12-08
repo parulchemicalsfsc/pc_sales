@@ -261,7 +261,8 @@ export default function Activity() {
   const [error, setError] = useState<string | null>(null);
 
   // Use global session tracker so timing continues across the whole website
-  const { user } = useAuth();
+  const { user, role } = useAuth();
+  const isTelecaller = (role || "").toLowerCase().replace(/\s+/g, "_").includes("telecaller");
   const { timerSeconds } = useSessionTracker({ userEmail: user?.email });
 
   // ── Load activity logs ─────────────────────────────────────────
@@ -337,38 +338,40 @@ export default function Activity() {
           </Typography>
         </Box>
         <Stack direction="row" spacing={1.5} alignItems="center">
-          {/* Session Timer */}
-          <Paper
-            elevation={0}
-            sx={{
-              display: "flex",
-              alignItems: "center",
-              gap: 0.75,
-              px: 1.5,
-              py: 0.75,
-              borderRadius: 2,
-              border: `1px solid ${border}`,
-              bgcolor: isDark
-                ? "rgba(124,58,237,0.1)"
-                : "rgba(124,58,237,0.06)",
-            }}
-          >
-            <TimerIcon sx={{ fontSize: 18, color: "#7c3aed" }} />
-            <Typography
-              variant="body2"
+          {/* Session Timer (hidden for telecaller users) */}
+          {!isTelecaller && (
+            <Paper
+              elevation={0}
               sx={{
-                fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                fontWeight: 700,
-                fontSize: "0.85rem",
-                color: "#7c3aed",
-                letterSpacing: "0.05em",
-                minWidth: 64,
-                textAlign: "center",
+                display: "flex",
+                alignItems: "center",
+                gap: 0.75,
+                px: 1.5,
+                py: 0.75,
+                borderRadius: 2,
+                border: `1px solid ${border}`,
+                bgcolor: isDark
+                  ? "rgba(124,58,237,0.1)"
+                  : "rgba(124,58,237,0.06)",
               }}
             >
-              {formatDuration(timerSeconds)}
-            </Typography>
-          </Paper>
+              <TimerIcon sx={{ fontSize: 18, color: "#7c3aed" }} />
+              <Typography
+                variant="body2"
+                sx={{
+                  fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+                  fontWeight: 700,
+                  fontSize: "0.85rem",
+                  color: "#7c3aed",
+                  letterSpacing: "0.05em",
+                  minWidth: 64,
+                  textAlign: "center",
+                }}
+              >
+                {formatDuration(timerSeconds)}
+              </Typography>
+            </Paper>
+          )}
           <TextField
             type="date"
             size="small"

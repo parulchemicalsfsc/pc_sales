@@ -703,67 +703,73 @@ def get_telecaller_dashboard(
     }
     return response_data
 
-def prepare_performance_export(db: SupabaseClient, start_date: str, end_date: str, telecaller_email: Optional[str] = None, order_status: Optional[str] = None, allowed_emails: Optional[Set[str]] = None, role: Optional[str] = None):
+def prepare_performance_export(
+    db: SupabaseClient,
+    start_date: str,
+    end_date: str,
+    telecaller_email: Optional[str] = None,
+    order_status: Optional[str] = None,
+    allowed_emails: Optional[Set[str]] = None,
+    role: Optional[str] = None,
+    include_screen_time: bool = True,
+):
     dashboard_data = get_telecaller_dashboard(db, start_date, end_date, telecaller_email, order_status, allowed_emails=allowed_emails)
     performance = dashboard_data.get("performance", [])
     summary = dashboard_data.get("summary", {})
-    
+
     role_clean = (role or "").strip().lower().replace(" ", "_")
     is_sales_manager = role_clean == "sales_manager"
 
+    summary_cards = [
+        {"label": "Total Calls", "value": str(summary.get("total_calls", 0))},
+        {"label": "Connected Calls", "value": str(summary.get("connected_calls", 0)), "subLabel": f"{summary.get('connected_pct', 0)}%"},
+        {"label": "Total Talk Time", "value": summary.get("total_call_duration", "0s")},
+    ]
+    if include_screen_time:
+        summary_cards.append({"label": "Total Screen Time", "value": summary.get("total_screen_duration", "0s")})
+    summary_cards.extend([
+        {"label": "Total Working Time", "value": summary.get("total_working_duration", "0s")},
+        {"label": "Average Call Duration", "value": summary.get("avg_duration", "0s")},
+        {"label": "Sales Managers Present" if is_sales_manager else "Present Users", "value": str(summary.get("present_telecallers", 0)), "subLabel": f"Out of {summary.get('total_telecallers', 0)} total"},
+        {"label": "Orders Generated", "value": str(summary.get("total_orders", 0)), "subLabel": f"{summary.get('conversion_rate', 0)}% Conv."},
+        {"label": "Approved Orders", "value": str(summary.get("approved_orders", 0))},
+        {"label": "Rejected Orders", "value": str(summary.get("rejected_orders", 0))},
+    ])
+
     if is_sales_manager:
-        headers = ["Rank", "Name", "Calls", "Attendance %", "Screen Time", "Total Talk Time", "Total Working Time"]
-        summary_cards = [
-            {"label": "Total Calls", "value": str(summary.get("total_calls", 0))},
-            {"label": "Connected Calls", "value": str(summary.get("connected_calls", 0)), "subLabel": f"{summary.get('connected_pct', 0)}%"},
-            {"label": "Total Talk Time", "value": summary.get("total_call_duration", "0s")},
-            {"label": "Total Screen Time", "value": summary.get("total_screen_duration", "0s")},
-            {"label": "Total Working Time", "value": summary.get("total_working_duration", "0s")},
-            {"label": "Average Call Duration", "value": summary.get("avg_duration", "0s")},
-            {"label": "Sales Managers Present", "value": str(summary.get("present_telecallers", 0)), "subLabel": f"Out of {summary.get('total_telecallers', 0)} total"},
-            {"label": "Orders Generated", "value": str(summary.get("total_orders", 0)), "subLabel": f"{summary.get('conversion_rate', 0)}% Conv."},
-            {"label": "Approved Orders", "value": str(summary.get("approved_orders", 0))},
-            {"label": "Rejected Orders", "value": str(summary.get("rejected_orders", 0))},
-        ]
-        rows = []
-        for i, row in enumerate(performance):
-            rows.append([
+        headers = ["Rank", "Name", "Calls", "Attendance %"]
+    else:
+        headers = ["Rank", "Name", "Calls", "Connected %", "Orders", "Attendance %"]
+    if include_screen_time:
+        headers.append("Screen Time")
+    headers.extend(["Total Talk Time", "Total Working Time"])
+
+    rows = []
+    for i, row in enumerate(performance):
+        if is_sales_manager:
+            entry = [
                 i + 1,
                 extract_name_from_email(row.get("email", "")),
                 row.get("calls", 0),
                 f"{row.get('attendance_pct', 0)}%",
-                row.get("screen_time", "0s"),
-                row.get("total_talk_time", "0s"),
-                row.get("total_time", "0s"),
-            ])
-    else:
-        headers = ["Rank", "Name", "Calls", "Connected %", "Orders", "Attendance %", "Screen Time", "Total Talk Time", "Total Working Time"]
-        summary_cards = [
-            {"label": "Total Calls", "value": str(summary.get("total_calls", 0))},
-            {"label": "Connected Calls", "value": str(summary.get("connected_calls", 0)), "subLabel": f"{summary.get('connected_pct', 0)}%"},
-            {"label": "Total Talk Time", "value": summary.get("total_call_duration", "0s")},
-            {"label": "Total Screen Time", "value": summary.get("total_screen_duration", "0s")},
-            {"label": "Total Working Time", "value": summary.get("total_working_duration", "0s")},
-            {"label": "Average Call Duration", "value": summary.get("avg_duration", "0s")},
-            {"label": "Present Users", "value": str(summary.get("present_telecallers", 0)), "subLabel": f"Out of {summary.get('total_telecallers', 0)} total"},
-            {"label": "Orders Generated", "value": str(summary.get("total_orders", 0)), "subLabel": f"{summary.get('conversion_rate', 0)}% Conv."},
-            {"label": "Approved Orders", "value": str(summary.get("approved_orders", 0))},
-            {"label": "Rejected Orders", "value": str(summary.get("rejected_orders", 0))},
-        ]
-        rows = []
-        for i, row in enumerate(performance):
-            rows.append([
+            ]
+        else:
+            entry = [
                 i + 1,
                 extract_name_from_email(row.get("email", "")),
                 row.get("calls", 0),
                 f"{row.get('connected_pct', 0)}%",
                 row.get("orders", 0),
                 f"{row.get('attendance_pct', 0)}%",
-                row.get("screen_time", "0s"),
-                row.get("total_talk_time", "0s"),
-                row.get("total_time", "0s"),
-            ])
-            
+            ]
+        if include_screen_time:
+            entry.append(row.get("screen_time", "0s"))
+        entry.extend([
+            row.get("total_talk_time", "0s"),
+            row.get("total_time", "0s"),
+        ])
+        rows.append(entry)
+
     return headers, rows, summary_cards
 
 def _parse_dt_to_ist(dt_val: Any) -> Optional[datetime]:

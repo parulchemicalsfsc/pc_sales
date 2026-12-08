@@ -212,8 +212,10 @@ interface TelecallerReportsProps {
 }
 
 export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps = {}) {
-  const { user } = useAuth();
+  const { user, role } = useAuth();
   const theme = useTheme();
+  const isTelecallerUser = (role || "").toLowerCase().replace(/\s+/g, "_").includes("telecaller");
+  const hideScreenTime = Boolean(fixedEmail) && isTelecallerUser;
 
   const thisMonth = getThisMonth();
   const [filters, setFilters] = useState({
@@ -604,7 +606,7 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
         </Grid>
 
         {/* Row 2: Timing & Working Hours */}
-        <Grid item xs={12} sm={6} md={4} lg={4}>
+        <Grid item xs={12} sm={6} md={hideScreenTime ? (config.showCallKpis ? 6 : 12) : 4} lg={hideScreenTime ? (config.showCallKpis ? 6 : 12) : 4}>
           <KpiCard
             label="Total Working Hours"
             value={summary.total_call_duration || summary.total_talk_time || "0s"}
@@ -614,18 +616,20 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
             loading={loading}
           />
         </Grid>
-        <Grid item xs={12} sm={6} md={4} lg={4}>
-          <KpiCard
-            label="Total Screen Time"
-            value={summary.total_screen_duration || "0s"}
-            subLabel="Active screen session time only"
-            icon={<TimeIcon fontSize="medium" />}
-            color="#0d9488"
-            loading={loading}
-          />
-        </Grid>
-        {config.showCallKpis && (
+        {!hideScreenTime && (
           <Grid item xs={12} sm={6} md={4} lg={4}>
+            <KpiCard
+              label="Total Screen Time"
+              value={summary.total_screen_duration || "0s"}
+              subLabel="Active screen session time only"
+              icon={<TimeIcon fontSize="medium" />}
+              color="#0d9488"
+              loading={loading}
+            />
+          </Grid>
+        )}
+        {config.showCallKpis && (
+          <Grid item xs={12} sm={6} md={hideScreenTime ? 6 : 4} lg={hideScreenTime ? 6 : 4}>
             <KpiCard
               label="Avg Call Duration"
               value={summary.avg_duration || "0s"}
@@ -803,7 +807,9 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
                           </>
                         )}
                         <TableCell sx={{ fontWeight: 700 }} align="right">Attendance %</TableCell>
-                        <TableCell sx={{ fontWeight: 700 }} align="right">Screen Time</TableCell>
+                        {!hideScreenTime && (
+                          <TableCell sx={{ fontWeight: 700 }} align="right">Screen Time</TableCell>
+                        )}
                         {config.showCallTableColumns && (
                           <TableCell sx={{ fontWeight: 700 }} align="right">Avg Duration</TableCell>
                         )}
@@ -869,11 +875,13 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
                           <TableCell align="right">
                             <Typography variant="body2">{row.attendance_pct}%</Typography>
                           </TableCell>
-                          <TableCell align="right">
-                            <Typography variant="body2" sx={{ color: "#0284c7", fontWeight: 600 }}>
-                              {row.screen_time || "0s"}
-                            </Typography>
-                          </TableCell>
+                          {!hideScreenTime && (
+                            <TableCell align="right">
+                              <Typography variant="body2" sx={{ color: "#0284c7", fontWeight: 600 }}>
+                                {row.screen_time || "0s"}
+                              </Typography>
+                            </TableCell>
+                          )}
                           {config.showCallTableColumns && (
                             <TableCell align="right">
                               <Typography variant="body2" color="text.secondary">
@@ -916,9 +924,11 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
                           </>
                         )}
                         <TableCell align="right" sx={{ fontWeight: 700 }}>-</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800, color: "#0284c7" }}>
-                          {summary.total_screen_duration || "0s"}
-                        </TableCell>
+                        {!hideScreenTime && (
+                          <TableCell align="right" sx={{ fontWeight: 800, color: "#0284c7" }}>
+                            {summary.total_screen_duration || "0s"}
+                          </TableCell>
+                        )}
                         {config.showCallTableColumns && (
                           <TableCell align="right" sx={{ fontWeight: 700 }}>
                             {summary.avg_duration || "0s"}
@@ -1316,15 +1326,17 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
                 <CardContent>
                   <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 2, flexWrap: "wrap", gap: 1 }}>
                     <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-                      Timing Trend (Screen & Call Time)
+                      {hideScreenTime ? "Working Hours Trend (Call Time)" : "Timing Trend (Screen & Call Time)"}
                     </Typography>
-                    <Chip
-                      label="Screen Time + Call Time = Total Time"
-                      size="small"
-                      color="primary"
-                      variant="outlined"
-                      sx={{ fontWeight: 600 }}
-                    />
+                    {!hideScreenTime && (
+                      <Chip
+                        label="Screen Time + Call Time = Total Time"
+                        size="small"
+                        color="primary"
+                        variant="outlined"
+                        sx={{ fontWeight: 600 }}
+                      />
+                    )}
                   </Box>
                   <Box sx={{ width: "100%", height: 320 }}>
                     {loading ? (
@@ -1353,9 +1365,9 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
                             }}
                           />
                           <Legend />
-                          <Bar dataKey="screen_time_hours" stackId="a" name="Screen Time" fill="#0284c7" />
+                          {!hideScreenTime && <Bar dataKey="screen_time_hours" stackId="a" name="Screen Time" fill="#0284c7" />}
                           <Bar dataKey="call_time_hours" stackId="a" name="Call Time" fill="#059669" radius={[4, 4, 0, 0]} />
-                          <Line type="monotone" dataKey="total_time_hours" name="Total Time" stroke="#7c3aed" strokeWidth={2} dot={{ r: 3 }} />
+                          {!hideScreenTime && <Line type="monotone" dataKey="total_time_hours" name="Total Time" stroke="#7c3aed" strokeWidth={2} dot={{ r: 3 }} />}
                         </ComposedChart>
                       </ResponsiveContainer>
                     )}

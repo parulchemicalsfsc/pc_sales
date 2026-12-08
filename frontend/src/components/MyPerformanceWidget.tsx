@@ -41,6 +41,7 @@ import { useAuth } from "../contexts/AuthContext";
 export default function MyPerformanceWidget() {
   const theme = useTheme();
   const { user, role } = useAuth();
+  const isTelecaller = (role || "").toLowerCase().replace(/\s+/g, "_").includes("telecaller");
   const [expanded, setExpanded] = useState(false);
   const [dateFilter, setDateFilter] = useState<string>("month"); // "today" | "yesterday" | "week" | "month" | "custom" | "all"
   const [customStartDate, setCustomStartDate] = useState<string>(() => {
@@ -218,7 +219,7 @@ export default function MyPerformanceWidget() {
                         <Typography variant="caption" color="text.secondary">
                           Today: <strong>{perf?.today_working_formatted || "0s"}</strong>
                         </Typography>
-                        {perf?.total_screen_formatted && (
+                        {!isTelecaller && perf?.total_screen_formatted && (
                           <Typography variant="caption" sx={{ color: "#0d9488", fontWeight: 600 }}>
                             • Screen: {perf.total_screen_formatted}
                           </Typography>
@@ -398,7 +399,9 @@ export default function MyPerformanceWidget() {
 
                 {dailyHours.length === 0 ? (
                   <Typography variant="body2" color="text.secondary" sx={{ py: 2, textAlign: "center" }}>
-                    No session activity recorded for this period. Active tab timer will log hours as you work.
+                    {isTelecaller
+                      ? "No calling activity recorded for this period."
+                      : "No session activity recorded for this period. Active tab timer will log hours as you work."}
                   </Typography>
                 ) : (
                   <TableContainer component={Paper} variant="outlined" sx={{ maxHeight: 260, borderRadius: 2 }}>
@@ -407,7 +410,7 @@ export default function MyPerformanceWidget() {
                         <TableRow>
                           <TableCell sx={{ fontWeight: 700 }}>Date</TableCell>
                           <TableCell sx={{ fontWeight: 700 }}>Call Duration (Working)</TableCell>
-                          <TableCell sx={{ fontWeight: 700 }}>Screen Time</TableCell>
+                          {!isTelecaller && <TableCell sx={{ fontWeight: 700 }}>Screen Time</TableCell>}
                           <TableCell sx={{ fontWeight: 700 }} align="right">Call Hours</TableCell>
                           <TableCell sx={{ fontWeight: 700 }} align="right">Status</TableCell>
                         </TableRow>
@@ -427,13 +430,15 @@ export default function MyPerformanceWidget() {
                                 sx={{ fontWeight: 600, bgcolor: "#1976d215", color: "#1976d2" }}
                               />
                             </TableCell>
-                            <TableCell>
-                              <Chip
-                                label={row.screen_formatted || "0s"}
-                                size="small"
-                                sx={{ fontWeight: 600, bgcolor: "#0d948815", color: "#0d9488" }}
-                              />
-                            </TableCell>
+                            {!isTelecaller && (
+                              <TableCell>
+                                <Chip
+                                  label={row.screen_formatted || "0s"}
+                                  size="small"
+                                  sx={{ fontWeight: 600, bgcolor: "#0d948815", color: "#0d9488" }}
+                                />
+                              </TableCell>
+                            )}
                             <TableCell align="right">
                               <Typography variant="body2">{row.hours}h</Typography>
                             </TableCell>

@@ -1370,7 +1370,7 @@ def get_telecaller_dashboard_route(
         print(f"Error generating telecaller dashboard: {e}")
         raise HTTPException(status_code=500, detail=f"Error generating telecaller dashboard: {str(e)}")
 
-@router.get("/telecaller/{report_type}/{format}", dependencies=[Depends(verify_telecaller_reports_access())])
+@router.get("/telecaller/{report_type}/{format}")
 def download_telecaller_report(
     report_type: str,
     format: str,
@@ -1382,6 +1382,7 @@ def download_telecaller_report(
     district: Optional[str] = None,
     village: Optional[str] = None,
     db: SupabaseClient = Depends(get_db),
+    authenticated_email: str = Depends(verify_telecaller_reports_access()),
 ):
     try:
         format = format.lower()
@@ -1453,7 +1454,25 @@ def download_telecaller_report(
         summary_paragraph = None
 
         if report_type == "performance":
-            res = prepare_performance_export(db, start_date, end_date, telecaller_email, order_status, allowed_emails=allowed_emails, role=role)
+            include_screen_time = True
+            if telecaller_email and telecaller_email.lower() != "all":
+                try:
+                    caller_res = db.table("app_users").select("role").ilike("email", authenticated_email.strip()).execute()
+                    caller_role = (caller_res.data[0].get("role") or "").strip().lower().replace(" ", "_") if caller_res.data else ""
+                    if "telecaller" in caller_role and telecaller_email.strip().lower() == authenticated_email.strip().lower():
+                        include_screen_time = False
+                except Exception:
+                    pass
+            res = prepare_performance_export(
+                db,
+                start_date,
+                end_date,
+                telecaller_email,
+                order_status,
+                allowed_emails=allowed_emails,
+                role=role,
+                include_screen_time=include_screen_time,
+            )
             title = f"{role_prefix} Performance Report" if role_prefix != "Performance" else "Performance Report"
         elif report_type == "attendance":
             res = prepare_attendance_export(db, start_date, end_date, telecaller_email, order_status, allowed_emails=allowed_emails, role=role)
