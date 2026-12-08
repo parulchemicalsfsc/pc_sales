@@ -822,7 +822,7 @@ export default function CallingList() {
                   reasonText += ` (Follow up: ${otherScheduleDate.replace("T", " ")})`;
                }
             }
-            finalNotes = `[Customer Reached - Not Interested] Reason: ${reasonText} ${callReason !== "Decision Maker" && callSubReason ? `- ${callSubReason}` : ""} | ${finalNotes}`;
+            finalNotes = `[Customer Reached - Not Interested] Reason: ${reasonText} ${callReason !== "Decision Maker" && callSubReason ? `- ${callSubReason}` : ""}${qSuffix} | ${finalNotes}`;
           } else return;
         } else if (callReach === "not_reached") {
           finalOutcome = "not_reachable";
@@ -2117,7 +2117,7 @@ export default function CallingList() {
       </Dialog>
 
       {/* ── Post-Call Dialog ── */}
-      <Dialog open={dialogOpen || qcDialogOpen} onClose={() => { if (!submitting) { setDialogOpen(false); setQcDialogOpen(false); setOrderCallItem(null); setCallbackCallItem(null); } }} maxWidth={callInterest === "interested" ? "sm" : "xs"} fullWidth fullScreen={isMobile} PaperProps={{ sx: { borderRadius: isMobile ? 0 : 3, p: 0.5 } }}>
+      <Dialog open={dialogOpen || qcDialogOpen} onClose={() => { if (!submitting) { setDialogOpen(false); setQcDialogOpen(false); setOrderCallItem(null); setCallbackCallItem(null); } }} maxWidth={callReach === "reached" && (callInterest === "interested" || callInterest === "not_interested") ? "sm" : "xs"} fullWidth fullScreen={isMobile} PaperProps={{ sx: { borderRadius: isMobile ? 0 : 3, p: 0.5 } }}>
         <DialogTitle sx={{ fontWeight: 800, fontSize: 18, pb: 0, display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
           <Box>
             {isQuickCall ? `Log Call Outcome (${qcCurrentIndex + 1} of ${qcQueue.length})` : "Log Call Outcome"}
@@ -2273,11 +2273,7 @@ export default function CallingList() {
                         value={interestedDetails}
                         onChange={e => setInterestedDetails(e.target.value)}
                         placeholder="Customer details or speak (Alt+V / mic)..."
-                        sx={{ "& .MuiOutlinedInput-root": { borderRadius: 2 }, mb: 2 }}
-                      />
-                      <TelecallerQuestionnaire
-                        data={wizardState.questionnaire}
-                        onChange={setQuestionnaire}
+                        sx={{ "& .MuiOutlinedInput-root": { borderRadius: 2 } }}
                       />
                     </Box>
                   )}
@@ -2407,6 +2403,13 @@ export default function CallingList() {
                         />
                       )}
                     </Box>
+                  )}
+
+                  {(callInterest === "interested" || callInterest === "not_interested") && (
+                    <TelecallerQuestionnaire
+                      data={wizardState.questionnaire}
+                      onChange={setQuestionnaire}
+                    />
                   )}
                 </Box>
               )}

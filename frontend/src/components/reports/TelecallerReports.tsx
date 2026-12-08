@@ -380,6 +380,7 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
   const performance = data?.performance || [];
   const callOutcomes = data?.call_outcomes || [];
   const attendance = data?.attendance || [];
+  const dailyAttendance = data?.daily_attendance || [];
   const orders = data?.orders || [];
 
   const tableHeaderStyle = {
@@ -1125,6 +1126,146 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
         )}
 
       </Grid>
+
+      {/* ── Day-by-Day Attendance Log ── */}
+      <Card sx={{ mb: 4 }}>
+        <CardContent sx={{ p: 0 }}>
+          <Box
+            sx={{
+              px: 2.5,
+              py: 2,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 1.5,
+              borderBottom: `1px solid ${theme.palette.divider}`,
+            }}
+          >
+            <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+              <Box sx={{ color: "primary.main" }}><CalendarIcon /></Box>
+              <Typography variant="h6" sx={{ fontWeight: 700, fontSize: "0.95rem" }}>
+                Daily Attendance Log ({filters.start_date} to {filters.end_date})
+              </Typography>
+              <Chip label={dailyAttendance.length} size="small" />
+            </Box>
+            <Stack direction="row" spacing={1}>
+              <Button
+                size="small"
+                variant="outlined"
+                color="info"
+                startIcon={downloading === "attendance-pdf" ? <CircularProgress size={14} color="inherit" /> : <PdfIcon />}
+                disabled={downloading !== null}
+                onClick={() => handleDownload("attendance", "pdf")}
+              >
+                Attendance PDF
+              </Button>
+              <Button
+                size="small"
+                variant="outlined"
+                color="success"
+                startIcon={downloading === "attendance-excel" ? <CircularProgress size={14} color="inherit" /> : <ExcelIcon />}
+                disabled={downloading !== null}
+                onClick={() => handleDownload("attendance", "excel")}
+              >
+                Attendance Excel
+              </Button>
+            </Stack>
+          </Box>
+          {loading ? (
+            <Box sx={{ p: 2 }}>{[...Array(5)].map((_, i) => <Skeleton key={i} height={38} sx={{ mb: 0.5 }} />)}</Box>
+          ) : dailyAttendance.length === 0 ? (
+            <Box sx={{ p: 4, textAlign: "center" }}>
+              <Typography color="text.secondary" variant="body2">No daily attendance data for selected filters</Typography>
+            </Box>
+          ) : (
+            <TableContainer sx={{ maxHeight: 420 }}>
+              <Table size="small" stickyHeader>
+                <TableHead>
+                  <TableRow>
+                    <TableCell sx={{ fontWeight: 700 }}>Date</TableCell>
+                    <TableCell sx={{ fontWeight: 700 }}>{config.userTableColumnHeader}</TableCell>
+                    <TableCell sx={{ fontWeight: 700 }}>First Login Time</TableCell>
+                    <TableCell sx={{ fontWeight: 700 }}>Last Logout Time</TableCell>
+                    <TableCell sx={{ fontWeight: 700 }} align="right">Working Hours</TableCell>
+                    <TableCell sx={{ fontWeight: 700 }} align="center">Status</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {dailyAttendance.map((row: any, idx: number) => {
+                    const isAbsent = !!row.is_absent || row.status === "Absent";
+                    return (
+                      <TableRow
+                        key={`${row.date}-${row.email}-${idx}`}
+                        hover
+                        sx={{
+                          bgcolor: isAbsent
+                            ? (theme.palette.mode === "dark" ? "rgba(211, 47, 47, 0.10)" : "rgba(211, 47, 47, 0.05)")
+                            : undefined,
+                          "&:nth-of-type(even)": !isAbsent ? { bgcolor: "action.hover" } : undefined,
+                        }}
+                      >
+                        <TableCell>
+                          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                            {row.date}
+                          </Typography>
+                        </TableCell>
+                        <TableCell>
+                          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                            {row.name || extractNameFromEmail(row.email)}
+                          </Typography>
+                        </TableCell>
+                        <TableCell>
+                          <Typography
+                            variant="body2"
+                            sx={{
+                              fontWeight: isAbsent ? 700 : 500,
+                              color: isAbsent ? "error.main" : "text.primary",
+                            }}
+                          >
+                            {row.first_login}
+                          </Typography>
+                        </TableCell>
+                        <TableCell>
+                          <Typography
+                            variant="body2"
+                            sx={{
+                              fontWeight: isAbsent ? 700 : 500,
+                              color: isAbsent ? "error.main" : "text.primary",
+                            }}
+                          >
+                            {row.last_logout}
+                          </Typography>
+                        </TableCell>
+                        <TableCell align="right">
+                          <Typography
+                            variant="body2"
+                            sx={{
+                              fontWeight: 700,
+                              color: isAbsent ? "error.main" : "primary.main",
+                            }}
+                          >
+                            {row.working_hours}
+                          </Typography>
+                        </TableCell>
+                        <TableCell align="center">
+                          <Chip
+                            label={row.status}
+                            size="small"
+                            color={isAbsent ? "error" : "success"}
+                            variant={isAbsent ? "filled" : "outlined"}
+                            sx={{ fontWeight: 700, minWidth: 74 }}
+                          />
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
+        </CardContent>
+      </Card>
 
       {/* ── Geographical Analysis ── */}
       {config.showGeography && (

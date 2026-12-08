@@ -131,6 +131,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     }
     setPermissionsLoaded(true);
     console.log(`[Auth] Loaded ${perms.size} permissions for ${currentUser.email} (role=${backendRole})`);
+
+    // Record once-per-IST-day session presence LOGIN when session auto-restores across days
+    const todayIST = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+    const loginKey = `last_daily_login_${currentUser.email.toLowerCase()}`;
+    if (!opts?.throwIfDeactivated && localStorage.getItem(loginKey) !== todayIST) {
+      localStorage.setItem(loginKey, todayIST);
+      activityAPI.logAuth("LOGIN").catch(() => {
+        localStorage.removeItem(loginKey);
+      });
+    }
   }, []);
 
   // ── Initial auth check + subscriber ─────────────────────────────────────────
@@ -281,6 +291,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       await loadPermissions(data.user, { throwIfDeactivated: true });
 
       // Log LOGIN event (fire-and-forget, only on explicit user sign-in)
+      const todayIST = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+      if (data.user.email) {
+        localStorage.setItem(`last_daily_login_${data.user.email.toLowerCase()}`, todayIST);
+      }
       activityAPI.logAuth("LOGIN").catch(() => { });
     }
   };

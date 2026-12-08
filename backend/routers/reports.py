@@ -12,6 +12,7 @@ from reports import ReportGenerator, REPORT_THEMES
 from rbac_utils import verify_permission, verify_telecaller_reports_access
 from services.telecaller_reports import (
     get_telecaller_dashboard,
+    build_daily_attendance_data,
     prepare_performance_export,
     prepare_attendance_export,
     prepare_call_logs_export,
@@ -1351,6 +1352,19 @@ def get_telecaller_dashboard_route(
     try:
         allowed_emails = get_role_emails(db, role)
         data = get_telecaller_dashboard(db, start_date, end_date, telecaller_email, order_status, allowed_emails=allowed_emails)
+        try:
+            daily_att = build_daily_attendance_data(
+                db,
+                start_date,
+                end_date,
+                telecaller_email=telecaller_email,
+                allowed_emails=allowed_emails,
+                role=role,
+            )
+            data["daily_attendance"] = daily_att.get("rows", [])
+        except Exception as da_err:
+            print(f"Warning generating daily attendance rows: {da_err}")
+            data["daily_attendance"] = []
         return data
     except Exception as e:
         print(f"Error generating telecaller dashboard: {e}")

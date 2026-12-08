@@ -766,37 +766,353 @@ def prepare_performance_export(db: SupabaseClient, start_date: str, end_date: st
             
     return headers, rows, summary_cards
 
-def prepare_attendance_export(db: SupabaseClient, start_date: str, end_date: str, telecaller_email: Optional[str] = None, order_status: Optional[str] = None, allowed_emails: Optional[Set[str]] = None, role: Optional[str] = None):
-    dashboard_data = get_telecaller_dashboard(db, start_date, end_date, telecaller_email, order_status, allowed_emails=allowed_emails)
-    att_summary = dashboard_data.get("attendance_summary_metrics", {})
-    attendance_list = dashboard_data.get("attendance", [])
+def _parse_dt_to_ist(dt_val: Any) -> Optional[datetime]:
+    """Parse an ISO timestamp string or datetime into an IST-aware datetime."""
+    if not dt_val:
+        return None
+    if isinstance(dt_val, datetime):
+        dt = dt_val
+    else:
+        dt_str = str(dt_val).strip()
+        if not dt_str:
+            return None
+        clean_str = dt_str.replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(clean_str)
+        except ValueError:
+            import re
+            clean_str = re.sub(r"\.(\d+)", lambda m: "." + m.group(1).ljust(6, "0")[:6], clean_str)
+            try:
+                dt = datetime.fromisoformat(clean_str)
+            except Exception:
+                return None
+        except Exception:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(IST)
 
-    summary_cards = [
-        {"label": "Total Users", "value": str(att_summary.get("total_users_count", 0))},
-        {"label": "Present Users", "value": str(att_summary.get("present_users_count", 0))},
-        {"label": "Users with Zero Attendance", "value": str(att_summary.get("zero_attendance_users_count", 0))},
-        {"label": "Overall Att %", "value": f"{att_summary.get('overall_attendance_pct', 0.0)}%"},
-        {"label": "Total Working Days", "value": str(att_summary.get("total_duty_days", 0))},
-    ]
 
-    summary_paragraph = (
-        f"During the selected reporting period ({start_date} to {end_date}), {att_summary.get('total_duty_days', 0)} official working days "
-        f"were recorded. Out of {att_summary.get('total_users_count', 0)} monitored users, {att_summary.get('present_users_count', 0)} registered "
-        f"attendance during the period, resulting in an overall attendance rate of {att_summary.get('overall_attendance_pct', 0.0)}%."
+def _build_date_range(start_date: str, end_date: str) -> List[str]:
+    """Generate inclusive chronological list of YYYY-MM-DD dates from start_date to end_date."""
+    try:
+        s_dt = datetime.strptime(start_date.strip(), "%Y-%m-%d").date()
+        e_dt = datetime.strptime(end_date.strip(), "%Y-%m-%d").date()
+        if s_dt > e_dt:
+            s_dt, e_dt = e_dt, s_dt
+        num_days = (e_dt - s_dt).days + 1
+        return [(s_dt + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(num_days)]
+    except Exception:
+        return []
+
+
+def build_daily_attendance_data(
+    db: SupabaseClient,
+    start_date: str,
+    end_date: str,
+    telecaller_email: Optional[str] = None,
+    allowed_emails: Optional[Set[str]] = None,
+    role: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Build day-by-day attendance records for every calendar day from start_date to end_date.
+    Includes Working Hours (call_logs duration), First Login Time, Last Logout Time,
+    and full-row 'Absent' state when a user has 0 min working time and no login/session for the day.
+    """
+    all_dates = _build_date_range(start_date, end_date)
+    if not all_dates:
+        return {
+            "rows": [],
+            "total_days": 0,
+            "total_users": 0,
+            "present_entries": 0,
+            "absent_entries": 0,
+            "overall_attendance_pct": 0.0,
+            "total_working_seconds": 0,
+            "total_working_duration": "0s",
+        }
+
+    eff_start = all_dates[0]
+    eff_end = all_dates[-1]
+    next_day = get_next_day_str(eff_end)
+    start_bound = f"{eff_start}T00:00:00+05:30"
+    end_bound = f"{next_day}T00:00:00+05:30"
+
+    selected_email = (
+        normalize_email(telecaller_email)
+        if telecaller_email and telecaller_email.lower() != "all"
+        else None
     )
 
-    headers = ["Rank", "Name", "Present Days", "Absent Days", "Total Days", "Attendance %", "Total Working Hours", "Status"]
+    # 1. Fetch call logs (working hours = collective call duration + call timestamps)
+    cl_query = (
+        db.table("call_logs")
+        .select("user_email, called_at, time_taken")
+        .gte("called_at", start_bound)
+        .lt("called_at", end_bound)
+    )
+    if selected_email:
+        cl_query = cl_query.ilike("user_email", selected_email)
+    call_logs = filter_by_allowed_emails(fetch_all_paginated(cl_query), "user_email", allowed_emails)
+
+    # 2. Fetch user sessions (active browser presence & last_heartbeat)
+    sess_query = (
+        db.table("user_sessions")
+        .select("user_email, session_date, total_seconds, last_heartbeat")
+        .gte("session_date", eff_start)
+        .lt("session_date", next_day)
+    )
+    if selected_email:
+        sess_query = sess_query.ilike("user_email", selected_email)
+    sessions_data: List[Dict[str, Any]] = []
+    try:
+        sessions_data = filter_by_allowed_emails(fetch_all_paginated(sess_query), "user_email", allowed_emails)
+    except Exception as e:
+        logger.warning(f"Error fetching user_sessions for daily attendance: {e}")
+
+    # 3. Fetch non-CALL activity logs (LOGIN, LOGOUT, CREATE, UPDATE, DELETE) in UTC equivalent of IST window
+    start_ist_dt = datetime.strptime(eff_start, "%Y-%m-%d").replace(tzinfo=IST)
+    end_ist_dt = datetime.strptime(next_day, "%Y-%m-%d").replace(tzinfo=IST)
+    utc_start = start_ist_dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    utc_end = end_ist_dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+
+    act_query = (
+        db.table("activity_logs")
+        .select("user_email, action_type, created_at")
+        .neq("action_type", "CALL")
+        .gte("created_at", utc_start)
+        .lt("created_at", utc_end)
+    )
+    if selected_email:
+        act_query = act_query.ilike("user_email", selected_email)
+    activity_logs: List[Dict[str, Any]] = []
+    try:
+        activity_logs = filter_by_allowed_emails(fetch_all_paginated(act_query), "user_email", allowed_emails)
+    except Exception as e:
+        logger.warning(f"Error fetching activity_logs for daily attendance: {e}")
+
+    # 4. Resolve reporting user set & human display names from app_users
+    users_name_map: Dict[str, str] = {}
+    try:
+        users_res = db.table("app_users").select("email, name").execute()
+        for u in (users_res.data or []):
+            em = normalize_email(u.get("email"))
+            if em:
+                users_name_map[em] = (u.get("name") or "").strip()
+    except Exception as e:
+        logger.warning(f"Failed to fetch app_users names for attendance: {e}")
+
+    extra_emails = (
+        {normalize_email(c.get("user_email")) for c in call_logs if c.get("user_email")}
+        | {normalize_email(s.get("user_email")) for s in sessions_data if s.get("user_email")}
+        | {normalize_email(a.get("user_email")) for a in activity_logs if a.get("user_email")}
+    )
+    target_emails = resolve_reporting_user_emails(
+        db, allowed_emails, selected_email=selected_email, extra_emails=extra_emails
+    )
+
+    display_names: Dict[str, str] = {}
+    for email in target_emails:
+        raw_name = users_name_map.get(email, "")
+        display_names[email] = raw_name if (raw_name and "@" not in raw_name) else extract_name_from_email(email)
+
+    sorted_emails = sorted(target_emails, key=lambda e: (display_names[e].lower(), e))
+    date_set = set(all_dates)
+
+    # 5. Bucket metrics by (email, date_str)
+    working_sec_map: Dict[tuple, int] = defaultdict(int)
+    call_times_map: Dict[tuple, List[datetime]] = defaultdict(list)
+    for log in call_logs:
+        email = normalize_email(log.get("user_email"))
+        dt_ist = _parse_dt_to_ist(log.get("called_at"))
+        if not email or not dt_ist:
+            continue
+        d_str = dt_ist.strftime("%Y-%m-%d")
+        if d_str not in date_set:
+            continue
+        try:
+            dur = max(int(round(float(log.get("time_taken") or 0))), 0)
+        except Exception:
+            dur = 0
+        working_sec_map[(email, d_str)] += dur
+        call_times_map[(email, d_str)].append(dt_ist)
+
+    session_sec_map: Dict[tuple, int] = defaultdict(int)
+    session_hb_map: Dict[tuple, List[datetime]] = defaultdict(list)
+    for s_row in sessions_data:
+        email = normalize_email(s_row.get("user_email"))
+        d_str = parse_to_ist_date(s_row.get("session_date"))
+        if not email or d_str not in date_set:
+            continue
+        try:
+            s_sec = max(int(round(float(s_row.get("total_seconds") or 0))), 0)
+        except Exception:
+            s_sec = 0
+        session_sec_map[(email, d_str)] += s_sec
+        hb_ist = _parse_dt_to_ist(s_row.get("last_heartbeat"))
+        if hb_ist:
+            session_hb_map[(email, d_str)].append(hb_ist)
+
+    login_times_map: Dict[tuple, List[datetime]] = defaultdict(list)
+    logout_times_map: Dict[tuple, List[datetime]] = defaultdict(list)
+    other_act_times_map: Dict[tuple, List[datetime]] = defaultdict(list)
+    for act in activity_logs:
+        email = normalize_email(act.get("user_email"))
+        dt_ist = _parse_dt_to_ist(act.get("created_at"))
+        if not email or not dt_ist:
+            continue
+        d_str = dt_ist.strftime("%Y-%m-%d")
+        if d_str not in date_set:
+            continue
+        action = (act.get("action_type") or "").strip().upper()
+        if action == "LOGIN":
+            login_times_map[(email, d_str)].append(dt_ist)
+        elif action == "LOGOUT":
+            logout_times_map[(email, d_str)].append(dt_ist)
+        else:
+            other_act_times_map[(email, d_str)].append(dt_ist)
+
+    # 6. Build row for every calendar day (start_date -> end_date) and user
+    daily_rows: List[Dict[str, Any]] = []
+    present_entries = 0
+    absent_entries = 0
+    total_working_seconds = 0
+
+    for d_str in all_dates:
+        day_start_ist = datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=IST)
+        day_end_ist = day_start_ist + timedelta(hours=23, minutes=59, seconds=59)
+
+        for email in sorted_emails:
+            key = (email, d_str)
+            work_sec = working_sec_map.get(key, 0)
+            sess_sec = session_sec_map.get(key, 0)
+
+            first_candidates: List[datetime] = []
+            last_candidates: List[datetime] = []
+
+            first_candidates.extend(login_times_map.get(key, []))
+            first_candidates.extend(other_act_times_map.get(key, []))
+            first_candidates.extend(call_times_map.get(key, []))
+
+            last_candidates.extend(logout_times_map.get(key, []))
+            last_candidates.extend(other_act_times_map.get(key, []))
+            last_candidates.extend(call_times_map.get(key, []))
+
+            for hb_ist in session_hb_map.get(key, []):
+                clamped_hb = min(max(hb_ist, day_start_ist), day_end_ist)
+                last_candidates.append(clamped_hb)
+                est_start = max(
+                    day_start_ist,
+                    clamped_hb - timedelta(seconds=min(sess_sec, 86400)),
+                )
+                first_candidates.append(est_start)
+
+            first_dt = min(first_candidates) if first_candidates else None
+            last_dt = max(last_candidates) if last_candidates else None
+            if first_dt and last_dt and last_dt < first_dt:
+                last_dt = first_dt
+
+            # 0 min working time AND no login/activity/session for the day -> full row Absent
+            is_absent = (work_sec <= 0 and first_dt is None)
+
+            if is_absent:
+                absent_entries += 1
+                daily_rows.append({
+                    "date": d_str,
+                    "email": email,
+                    "name": display_names[email],
+                    "first_login": "Absent",
+                    "last_logout": "Absent",
+                    "working_hours": "Absent",
+                    "working_seconds": 0,
+                    "screen_seconds": 0,
+                    "status": "Absent",
+                    "is_absent": True,
+                })
+            else:
+                present_entries += 1
+                total_working_seconds += work_sec
+                first_str = first_dt.strftime("%I:%M:%S %p") if first_dt else "N/A"
+                end_dt = last_dt or first_dt
+                last_str = end_dt.strftime("%I:%M:%S %p") if end_dt else "N/A"
+                daily_rows.append({
+                    "date": d_str,
+                    "email": email,
+                    "name": display_names[email],
+                    "first_login": first_str,
+                    "last_logout": last_str,
+                    "working_hours": format_call_duration_hms(work_sec),
+                    "working_seconds": work_sec,
+                    "screen_seconds": sess_sec,
+                    "status": "Present",
+                    "is_absent": False,
+                })
+
+    total_records = len(daily_rows)
+    overall_att_pct = round((present_entries / total_records) * 100, 1) if total_records > 0 else 0.0
+
+    return {
+        "rows": daily_rows,
+        "total_days": len(all_dates),
+        "total_users": len(sorted_emails),
+        "present_entries": present_entries,
+        "absent_entries": absent_entries,
+        "overall_attendance_pct": overall_att_pct,
+        "total_working_seconds": total_working_seconds,
+        "total_working_duration": format_call_duration_hms(total_working_seconds),
+    }
+
+
+def prepare_attendance_export(db: SupabaseClient, start_date: str, end_date: str, telecaller_email: Optional[str] = None, order_status: Optional[str] = None, allowed_emails: Optional[Set[str]] = None, role: Optional[str] = None):
+    daily_data = build_daily_attendance_data(
+        db,
+        start_date,
+        end_date,
+        telecaller_email=telecaller_email,
+        allowed_emails=allowed_emails,
+        role=role,
+    )
+    daily_rows = daily_data["rows"]
+    total_days = daily_data["total_days"]
+    total_users = daily_data["total_users"]
+    present_entries = daily_data["present_entries"]
+    absent_entries = daily_data["absent_entries"]
+    overall_att_pct = daily_data["overall_attendance_pct"]
+    total_working_duration = daily_data["total_working_duration"]
+
+    is_single_user = total_users == 1
+    summary_cards = [
+        {"label": "Total Users" if not is_single_user else "User", "value": daily_rows[0]["name"] if is_single_user and daily_rows else str(total_users)},
+        {"label": "Total Days", "value": str(total_days)},
+        {"label": "Present Days" if is_single_user else "Present Entries", "value": str(present_entries)},
+        {"label": "Absent Days" if is_single_user else "Absent Entries", "value": str(absent_entries)},
+        {"label": "Attendance %", "value": f"{overall_att_pct}%"},
+        {"label": "Total Working Hours", "value": total_working_duration},
+    ]
+
+    if is_single_user and daily_rows:
+        summary_paragraph = (
+            f"Day-by-day attendance report for {daily_rows[0]['name']} from {start_date} to {end_date} ({total_days} days). "
+            f"Recorded {present_entries} Present day(s) and {absent_entries} Absent day(s) ({overall_att_pct}% attendance), "
+            f"with {total_working_duration} total working call hours."
+        )
+    else:
+        summary_paragraph = (
+            f"Day-by-day attendance report from {start_date} to {end_date} ({total_days} calendar days) across {total_users} monitored users "
+            f"({len(daily_rows)} total records). Recorded {present_entries} Present and {absent_entries} Absent entries "
+            f"({overall_att_pct}% overall attendance), with {total_working_duration} total working call hours."
+        )
+
+    headers = ["Date", "Name", "First Login Time", "Last Logout Time", "Working Hours", "Status"]
     rows = []
-    for i, row in enumerate(attendance_list):
+    for r in daily_rows:
         rows.append([
-            i + 1,
-            extract_name_from_email(row.get("email", "")),
-            row.get("present_days", 0),
-            row.get("absent_days", 0),
-            row.get("total_duty_days", 0),
-            f"{row.get('attendance_pct', 0)}%",
-            row.get("total_working_time", "00:00:00"),
-            row.get("status", "Needs Improvement")
+            r["date"],
+            r["name"],
+            r["first_login"],
+            r["last_logout"],
+            r["working_hours"],
+            r["status"],
         ])
 
     return headers, rows, summary_cards, summary_paragraph
