@@ -1230,7 +1230,7 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
                             variant="body2"
                             sx={{
                               fontWeight: isAbsent ? 700 : 500,
-                              color: isAbsent ? "error.main" : "text.primary",
+                              color: isAbsent ? "error.main" : row.first_login === "No Call" ? "text.secondary" : "text.primary",
                             }}
                           >
                             {row.first_login}
@@ -1241,7 +1241,7 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
                             variant="body2"
                             sx={{
                               fontWeight: isAbsent ? 700 : 500,
-                              color: isAbsent ? "error.main" : "text.primary",
+                              color: isAbsent ? "error.main" : row.last_logout === "No Call" ? "text.secondary" : "text.primary",
                             }}
                           >
                             {row.last_logout}

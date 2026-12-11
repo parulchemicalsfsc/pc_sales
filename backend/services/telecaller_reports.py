@@ -876,7 +876,7 @@ def build_daily_attendance_data(
     except Exception as e:
         logger.warning(f"Error fetching calling_assignments.call_started_at for attendance: {e}")
 
-    # 3. Fetch immutable CALL_START activity logs (in UTC equivalent of IST window)
+    # 3. Fetch CALL_START & website activity logs (LOGIN, LOGOUT, CREATE, UPDATE, DELETE, etc.) in UTC equivalent of IST window
     start_ist_dt = datetime.strptime(eff_start, "%Y-%m-%d").replace(tzinfo=IST)
     end_ist_dt = datetime.strptime(next_day, "%Y-%m-%d").replace(tzinfo=IST)
     utc_start = start_ist_dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
@@ -885,17 +885,32 @@ def build_daily_attendance_data(
     act_query = (
         db.table("activity_logs")
         .select("user_email, action_type, created_at")
-        .eq("action_type", "CALL_START")
+        .neq("action_type", "CALL")
         .gte("created_at", utc_start)
         .lt("created_at", utc_end)
     )
     if selected_email:
         act_query = act_query.ilike("user_email", selected_email)
-    call_start_logs: List[Dict[str, Any]] = []
+    activity_logs: List[Dict[str, Any]] = []
     try:
-        call_start_logs = filter_by_allowed_emails(fetch_all_paginated(act_query), "user_email", allowed_emails)
+        activity_logs = filter_by_allowed_emails(fetch_all_paginated(act_query), "user_email", allowed_emails)
     except Exception as e:
-        logger.warning(f"Error fetching CALL_START activity_logs for attendance: {e}")
+        logger.warning(f"Error fetching activity_logs for attendance: {e}")
+
+    # 3b. Fetch user_sessions so opening the website (even with 0 calls) counts as Present
+    sess_query = (
+        db.table("user_sessions")
+        .select("user_email, session_date, total_seconds, last_heartbeat")
+        .gte("session_date", eff_start)
+        .lt("session_date", next_day)
+    )
+    if selected_email:
+        sess_query = sess_query.ilike("user_email", selected_email)
+    sessions_data: List[Dict[str, Any]] = []
+    try:
+        sessions_data = filter_by_allowed_emails(fetch_all_paginated(sess_query), "user_email", allowed_emails)
+    except Exception as e:
+        logger.warning(f"Error fetching user_sessions for attendance: {e}")
 
     # 4. Resolve reporting user set & human display names from app_users
     users_name_map: Dict[str, str] = {}
@@ -911,7 +926,8 @@ def build_daily_attendance_data(
     extra_emails = (
         {normalize_email(c.get("user_email")) for c in call_logs if c.get("user_email")}
         | {normalize_email(ca.get("user_email")) for ca in assignment_starts if ca.get("user_email")}
-        | {normalize_email(a.get("user_email")) for a in call_start_logs if a.get("user_email")}
+        | {normalize_email(a.get("user_email")) for a in activity_logs if a.get("user_email")}
+        | {normalize_email(s.get("user_email")) for s in sessions_data if s.get("user_email")}
     )
     target_emails = resolve_reporting_user_emails(
         db, allowed_emails, selected_email=selected_email, extra_emails=extra_emails
@@ -925,10 +941,12 @@ def build_daily_attendance_data(
     sorted_emails = sorted(target_emails, key=lambda e: (display_names[e].lower(), e))
     date_set = set(all_dates)
 
-    # 5. Bucket working hours, call-button clicks (start), and form-submit timestamps (logout)
+    # 5. Bucket working hours, call-button clicks (start), form-submit timestamps (logout), and website presence
     working_sec_map: Dict[tuple, int] = defaultdict(int)
     call_start_times_map: Dict[tuple, List[datetime]] = defaultdict(list)
     submit_times_map: Dict[tuple, List[datetime]] = defaultdict(list)
+    site_open_keys: Set[tuple] = set()
+    session_sec_map: Dict[tuple, int] = defaultdict(int)
 
     for log in call_logs:
         email = normalize_email(log.get("user_email"))
@@ -938,6 +956,7 @@ def build_daily_attendance_data(
         d_str = sub_ist.strftime("%Y-%m-%d")
         if d_str not in date_set:
             continue
+        site_open_keys.add((email, d_str))
         try:
             dur = max(int(round(float(log.get("time_taken") or 0))), 0)
         except Exception:
@@ -958,16 +977,32 @@ def build_daily_attendance_data(
             continue
         d_str = st_ist.strftime("%Y-%m-%d")
         if d_str in date_set:
+            site_open_keys.add((email, d_str))
             call_start_times_map[(email, d_str)].append(st_ist)
 
-    for act in call_start_logs:
+    for act in activity_logs:
         email = normalize_email(act.get("user_email"))
         st_ist = _parse_dt_to_ist(act.get("created_at"))
         if not email or not st_ist:
             continue
         d_str = st_ist.strftime("%Y-%m-%d")
-        if d_str in date_set:
+        if d_str not in date_set:
+            continue
+        site_open_keys.add((email, d_str))
+        action = (act.get("action_type") or "").strip().upper()
+        if action == "CALL_START":
             call_start_times_map[(email, d_str)].append(st_ist)
+
+    for s_row in sessions_data:
+        email = normalize_email(s_row.get("user_email"))
+        d_str = parse_to_ist_date(s_row.get("session_date"))
+        if not email or d_str not in date_set:
+            continue
+        site_open_keys.add((email, d_str))
+        try:
+            session_sec_map[(email, d_str)] += max(int(round(float(s_row.get("total_seconds") or 0))), 0)
+        except Exception:
+            pass
 
     # 6. Build row for every calendar day (start_date -> end_date) and user
     daily_rows: List[Dict[str, Any]] = []
@@ -979,16 +1014,20 @@ def build_daily_attendance_data(
         for email in sorted_emails:
             key = (email, d_str)
             work_sec = working_sec_map.get(key, 0)
-            starts = call_start_times_map.get(key, [])
+            starts = list(call_start_times_map.get(key, []))
             submits = submit_times_map.get(key, [])
+            if submits:
+                # Never let a later call's start override an earlier un-timed call submit
+                starts.append(min(submits))
 
-            first_call_dt = min(starts) if starts else (min(submits) if submits else None)
+            first_call_dt = min(starts) if starts else None
             last_submit_dt = max(submits) if submits else None
-            if first_call_dt and last_submit_dt and last_submit_dt < first_call_dt:
-                first_call_dt = min(first_call_dt, last_submit_dt)
 
-            # 0 min working time AND no call click / form submit for the day -> full row Absent
-            is_absent = (work_sec <= 0 and first_call_dt is None and last_submit_dt is None)
+            opened_website = key in site_open_keys
+            has_calls = (work_sec > 0 or first_call_dt is not None or last_submit_dt is not None)
+
+            # Absent only when they neither opened the website nor made/started any call
+            is_absent = (not opened_website and not has_calls)
 
             if is_absent:
                 absent_entries += 1
@@ -1007,8 +1046,12 @@ def build_daily_attendance_data(
             else:
                 present_entries += 1
                 total_working_seconds += work_sec
-                first_str = first_call_dt.strftime("%I:%M:%S %p") if first_call_dt else "N/A"
-                last_str = last_submit_dt.strftime("%I:%M:%S %p") if last_submit_dt else "Pending Submit"
+                if has_calls:
+                    first_str = first_call_dt.strftime("%I:%M:%S %p") if first_call_dt else "No Call"
+                    last_str = last_submit_dt.strftime("%I:%M:%S %p") if last_submit_dt else "Pending Submit"
+                else:
+                    first_str = "No Call"
+                    last_str = "No Call"
                 daily_rows.append({
                     "date": d_str,
                     "email": email,
@@ -1017,7 +1060,7 @@ def build_daily_attendance_data(
                     "last_logout": last_str,
                     "working_hours": format_call_duration_hms(work_sec),
                     "working_seconds": work_sec,
-                    "screen_seconds": 0,
+                    "screen_seconds": session_sec_map.get(key, 0),
                     "status": "Present",
                     "is_absent": False,
                 })
