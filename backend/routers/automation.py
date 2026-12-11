@@ -934,7 +934,9 @@ def get_calling_summary(
 _CALL_TIMERS = {}
 
 class StartCallTimerRequest(BaseModel):
-    assignment_id: int
+    assignment_id: Optional[int] = None
+    entity_id: Optional[int] = None
+    entity_type: Optional[str] = None
 
 @router.post("/start-call-timer")
 def start_call_timer(
@@ -942,21 +944,36 @@ def start_call_timer(
     user_email: str = Header(..., alias="x-user-email"),
     db: SupabaseClient = Depends(get_db),
 ):
-    """Telecaller clicked Call, start the timer."""
+    """Telecaller clicked Call, start the timer and record immutable CALL_START log."""
     try:
         now_utc = datetime.now(pytz.utc)
-        
-        # Store in memory
-        _CALL_TIMERS[f"{user_email}_{body.assignment_id}"] = now_utc
 
-        # Try to save to DB (will fail if migration not run, but we ignore the error)
+        # Store in memory for duration tracking
+        if body.assignment_id is not None:
+            _CALL_TIMERS[f"{user_email}_{body.assignment_id}"] = now_utc
+            # Save call_started_at on the assignment (survives server restarts)
+            try:
+                db.table("calling_assignments") \
+                    .eq("assignment_id", body.assignment_id) \
+                    .eq("user_email", user_email) \
+                    .update({"call_started_at": now_utc.isoformat()}).execute()
+            except Exception:
+                pass
+        if body.entity_id is not None:
+            _CALL_TIMERS[f"{user_email}_entity_{body.entity_id}"] = now_utc
+
+        # Record immutable CALL_START event so earlier days' first-call clicks are never overwritten
         try:
-            db.table("calling_assignments") \
-                .eq("assignment_id", body.assignment_id) \
-                .eq("user_email", user_email) \
-                .update({"call_started_at": now_utc.isoformat()}).execute()
-        except Exception:
-            pass
+            logger_service = get_activity_logger(db)
+            logger_service.log_activity(
+                user_email=user_email,
+                action_type="CALL_START",
+                action_description="Clicked Call button",
+                entity_type=body.entity_type or ("assignment" if body.assignment_id is not None else "customer"),
+                entity_id=body.entity_id if body.entity_id is not None else body.assignment_id,
+            )
+        except Exception as log_err:
+            logger.warning(f"Failed to log CALL_START activity: {log_err}")
 
         return {"message": "Timer started"}
     except Exception as e:
@@ -1063,6 +1080,12 @@ def log_adhoc_call(
                 logger.warning(f"[ADHOC-CALL] Failed to schedule callback: {_cb_err}")
 
         # Always write a call_logs entry
+        adhoc_time_taken = None
+        entity_timer_key = f"{user_email}_entity_{body.entity_id}"
+        if entity_timer_key in _CALL_TIMERS:
+            start_dt = _CALL_TIMERS.pop(entity_timer_key)
+            adhoc_time_taken = min(max(int((datetime.now(pytz.utc) - start_dt).total_seconds()), 0), 86400)
+
         log_row = {
             "assignment_id": assignment_id,
             "customer_id": body.entity_id,
@@ -1071,12 +1094,21 @@ def log_adhoc_call(
             "notes": body.notes or "",
             "called_at": datetime.now(pytz.timezone("Asia/Kolkata")).isoformat(),
         }
+        if adhoc_time_taken is not None:
+            log_row["time_taken"] = adhoc_time_taken
         if body.call_outcome == "callback" and body.callback_date:
             log_row["callback_date"] = body.callback_date
         if body.survey_data:
             log_row["survey_data"] = body.survey_data
 
-        db.table("call_logs").insert(log_row).execute()
+        try:
+            db.table("call_logs").insert(log_row).execute()
+        except Exception as e:
+            if "time_taken" in log_row:
+                del log_row["time_taken"]
+                db.table("call_logs").insert(log_row).execute()
+            else:
+                raise e
 
         # If survey_data provided and entity is customer, update cattle_profile
         if body.survey_data and body.entity_type == "customer":

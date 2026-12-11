@@ -746,6 +746,10 @@ export default function CallingList() {
   const handleOrderConfirmationCallButton = (e: React.MouseEvent, order: any) => {
     e.stopPropagation();
     if (order.customer_mobile) window.open(`tel:${order.customer_mobile}`, "_self");
+    if (order.customer_id) {
+      const entityType = order.customer_type?.toLowerCase() === "mantri" ? "distributor" : "customer";
+      automationAPI.startCallTimer({ entity_id: order.customer_id, entity_type: entityType }).catch(() => {});
+    }
     setTimeout(() => {
       setOrderCallItem(order);
       setCallbackCallItem(null);
@@ -893,7 +897,16 @@ export default function CallingList() {
         setToast({ msg: "Call logged successfully", sev: "success" });
         // Next in queue
         if (qcCurrentIndex < qcQueue.length - 1) {
-          setQcCurrentIndex(prev => prev + 1);
+          const nextIdx = qcCurrentIndex + 1;
+          const nextItem = qcQueue[nextIdx];
+          if (nextItem) {
+            const nextEntityType = role === "sales_manager" ? "distributor" : "customer";
+            const nextEntityId = nextEntityType === "customer" ? nextItem.customer_id : nextItem.entity_id;
+            if (nextEntityId) {
+              automationAPI.startCallTimer({ entity_id: nextEntityId, entity_type: nextEntityType }).catch(() => {});
+            }
+          }
+          setQcCurrentIndex(nextIdx);
           setOutcome("");
           dispatchWizard({ type: "RESET" });
           setSubmitting(false);
@@ -943,6 +956,12 @@ export default function CallingList() {
     if (qcSelectedIds.size === 0) return;
     const selectedItems = qcResults.filter(r => qcSelectedIds.has(role === "sales_manager" ? r.entity_id : r.customer_id));
     if (selectedItems.length === 0) return;
+    const firstItem = selectedItems[0];
+    const firstEntityType = role === "sales_manager" ? "distributor" : "customer";
+    const firstEntityId = firstEntityType === "customer" ? firstItem?.customer_id : firstItem?.entity_id;
+    if (firstEntityId) {
+      automationAPI.startCallTimer({ entity_id: firstEntityId, entity_type: firstEntityType }).catch(() => {});
+    }
     setQcQueue(selectedItems);
     setQcCurrentIndex(0);
     setOutcome("");

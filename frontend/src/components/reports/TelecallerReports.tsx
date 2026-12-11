@@ -1195,8 +1195,8 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
                   <TableRow>
                     <TableCell sx={{ fontWeight: 700 }}>Date</TableCell>
                     <TableCell sx={{ fontWeight: 700 }}>{config.userTableColumnHeader}</TableCell>
-                    <TableCell sx={{ fontWeight: 700 }}>First Login Time</TableCell>
-                    <TableCell sx={{ fontWeight: 700 }}>Last Logout Time</TableCell>
+                    <TableCell sx={{ fontWeight: 700 }}>First Call Login Time</TableCell>
+                    <TableCell sx={{ fontWeight: 700 }}>Last Submit Logout Time</TableCell>
                     <TableCell sx={{ fontWeight: 700 }} align="right">Working Hours</TableCell>
                     <TableCell sx={{ fontWeight: 700 }} align="center">Status</TableCell>
                   </TableRow>

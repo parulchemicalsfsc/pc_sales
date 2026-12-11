@@ -835,8 +835,13 @@ export const automationAPI = {
     const response = await apiClient.get("/api/automation/calling-summary");
     return response.data;
   },
-  startCallTimer: async (assignmentId: number) => {
-    const response = await apiClient.post("/api/automation/start-call-timer", { assignment_id: assignmentId });
+  startCallTimer: async (
+    assignmentIdOrPayload: number | { assignment_id?: number; entity_id?: number; entity_type?: string }
+  ) => {
+    const payload = typeof assignmentIdOrPayload === "number"
+      ? { assignment_id: assignmentIdOrPayload }
+      : assignmentIdOrPayload;
+    const response = await apiClient.post("/api/automation/start-call-timer", payload);
     return response.data;
   },
   updateCallStatus: async (assignmentId: number, outcome: string, notes?: string, callbackDate?: string, surveyData?: any) => {
