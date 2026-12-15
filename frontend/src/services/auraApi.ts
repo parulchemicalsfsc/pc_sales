@@ -315,6 +315,7 @@ const KNOWN_AUTH_MAP: Record<string, string> = {
   "yashdave182@gmail.com": "f01c52f3-87c4-4d0d-b47b-20cd8af22732",
   "fscalcival.parulchemicals@gmail.com": "345877af-93ad-46f8-9527-b5ecef43e06b",
   "career.parulchemicals@gmail.com": "1e2453e1-529e-4c4e-9507-c2bc37b44f75",
+  "waghodia.fscfo@gmail.com": "90c1c8a2-12bd-49c6-8a65-7c61c4c9d837",
 };
 
 export async function resolveOfficerUserId(userIdOrEmail?: string | null): Promise<string | null> {
@@ -427,8 +428,8 @@ function mapAdminOfficerToFieldOfficer(
     name,
     phone: o.mobile || "N/A",
     email,
-    assigned_districts: ["Gujarat"],
-    assigned_talukas: ["Vadodara"],
+    assigned_districts: Array.isArray(o.assigned_districts) && o.assigned_districts.length > 0 ? o.assigned_districts : ["Vadodara"],
+    assigned_talukas: Array.isArray(o.assigned_talukas) && o.assigned_talukas.length > 0 ? o.assigned_talukas : ["Vadodara"],
     today_status: o.status === "active" ? "in_visit" : "idle",
     monthly_target_amount: targetAmount,
     monthly_target_liters: 500,
@@ -447,6 +448,133 @@ function mapAdminOfficerToFieldOfficer(
     latest_session_id: o.latest_session_id,
     last_location: o.last_location,
   };
+}
+
+/**
+ * Fetches live officer metrics from `/admin/officers` and merges provisioned
+ * Supabase Auth + `public.users` + territory assignments so newly created IDs
+ * appear immediately (even before their first GPS session) with full profile info.
+ */
+async function fetchMergedRawOfficers(filterDate?: string): Promise<any[]> {
+  const serviceHeaders = {
+    apikey: AURA_SUPABASE_SERVICE_ROLE_KEY,
+    Authorization: `Bearer ${AURA_SUPABASE_SERVICE_ROLE_KEY}`,
+  };
+
+  const [adminRes, authRes, pubUsersRes, territoryRes] = await Promise.allSettled([
+    auraClient.get<any[]>("/admin/officers", {
+      params: filterDate ? { filter_date: filterDate } : undefined,
+    }),
+    axios.get<{ users: any[] }>(`${AURA_SUPABASE_URL}/auth/v1/admin/users`, { headers: serviceHeaders }),
+    axios.get<any[]>(`${AURA_SUPABASE_URL}/rest/v1/users?select=id,email,name,mobile,role,is_active`, { headers: serviceHeaders }),
+    axios.get<any[]>(`${AURA_SUPABASE_URL}/rest/v1/officer_assigned_villages?select=officer_email,taluka,district`, { headers: serviceHeaders }),
+  ]);
+
+  const adminList: any[] =
+    adminRes.status === "fulfilled" && Array.isArray(adminRes.value.data)
+      ? adminRes.value.data
+      : [];
+  const authUsers: any[] =
+    authRes.status === "fulfilled" && Array.isArray(authRes.value.data?.users)
+      ? authRes.value.data.users
+      : [];
+  const pubUsers: any[] =
+    pubUsersRes.status === "fulfilled" && Array.isArray(pubUsersRes.value.data)
+      ? pubUsersRes.value.data
+      : [];
+  const territories: any[] =
+    territoryRes.status === "fulfilled" && Array.isArray(territoryRes.value.data)
+      ? territoryRes.value.data
+      : [];
+
+  const pubByEmail = new Map<string, any>();
+  for (const pu of pubUsers) {
+    const em = (pu.email || "").toLowerCase().trim();
+    if (em) pubByEmail.set(em, pu);
+  }
+
+  const talukasByEmail = new Map<string, Set<string>>();
+  const districtsByEmail = new Map<string, Set<string>>();
+  for (const tv of territories) {
+    const em = (tv.officer_email || "").toLowerCase().trim();
+    if (!em) continue;
+    if (tv.taluka) {
+      if (!talukasByEmail.has(em)) talukasByEmail.set(em, new Set());
+      talukasByEmail.get(em)!.add(String(tv.taluka).trim());
+    }
+    if (tv.district) {
+      if (!districtsByEmail.has(em)) districtsByEmail.set(em, new Set());
+      districtsByEmail.get(em)!.add(String(tv.district).trim());
+    }
+  }
+
+  const merged = new Map<string, any>();
+  const enrichOfficer = (o: any, authUser?: any) => {
+    const email = (o.email || authUser?.email || "").toLowerCase().trim();
+    const meta = authUser?.user_metadata || {};
+    const pu = email ? pubByEmail.get(email) : undefined;
+    const tSet = email ? talukasByEmail.get(email) : undefined;
+    const dSet = email ? districtsByEmail.get(email) : undefined;
+
+    return {
+      ...o,
+      name: o.name && o.name !== email ? o.name : (pu?.name || meta.full_name || meta.name || o.name || email),
+      mobile: o.mobile || pu?.mobile || meta.mobile || "N/A",
+      assigned_talukas:
+        tSet && tSet.size > 0
+          ? Array.from(tSet)
+          : (meta.taluka ? String(meta.taluka).split(/[,&]/).map((s: string) => s.trim()).filter(Boolean) : undefined),
+      assigned_districts:
+        dSet && dSet.size > 0
+          ? Array.from(dSet)
+          : (meta.district ? [String(meta.district).trim()] : undefined),
+    };
+  };
+
+  const authById = new Map<string, any>();
+  for (const au of authUsers) {
+    if (au?.id) authById.set(au.id, au);
+  }
+
+  for (const o of adminList) {
+    const uid = o.user_id || o.id;
+    if (uid) merged.set(uid, enrichOfficer(o, authById.get(uid)));
+  }
+
+  for (const au of authUsers) {
+    const uid = au?.id;
+    if (!uid || merged.has(uid)) continue;
+    const meta = au.user_metadata || {};
+    const roleStr = String(meta.role || "field_officer").toLowerCase();
+    if (roleStr === "admin" || roleStr === "caller" || roleStr === "manager") continue;
+
+    const email = (au.email || "").toLowerCase().trim();
+    const pu = email ? pubByEmail.get(email) : undefined;
+    if (pu && pu.is_active === false) continue;
+
+    merged.set(
+      uid,
+      enrichOfficer(
+        {
+          user_id: uid,
+          email,
+          name: pu?.name || meta.full_name || meta.name || email,
+          mobile: pu?.mobile || meta.mobile || "N/A",
+          status: "idle",
+          today_distance_km: 0,
+          total_distance_km: 0,
+          sessions_count_today: 0,
+          total_sessions_count: 0,
+          last_active_at: null,
+          latest_session_id: null,
+          last_location: null,
+        },
+        au
+      )
+    );
+  }
+
+  return Array.from(merged.values());
 }
 
 function mapRowToStockRequest(row: any): StockRequest {
@@ -1012,19 +1140,17 @@ export const auraManagerAPI = {
       { params: { month_year: monthYear } }
     ),
 
-  // 12. Field Officers List - 100% Real from AURA backend
+  // 12. Field Officers List - 100% Real from AURA backend + Supabase Auth
   getOfficersList: async (filterDate?: string) => {
     try {
-      const res = await auraClient.get<any[]>("/admin/officers", {
-        params: filterDate ? { filter_date: filterDate } : undefined,
-      });
-      if (Array.isArray(res.data) && res.data.length > 0) {
-        cachedOfficersList = res.data;
-        const field_officers = res.data.map(mapAdminOfficerToItem);
+      const merged = await fetchMergedRawOfficers(filterDate);
+      if (merged.length > 0) {
+        cachedOfficersList = merged;
+        const field_officers = merged.map(mapAdminOfficerToItem);
         return { data: { field_officers, count: field_officers.length } };
       }
     } catch (e) {
-      console.warn("[AURA] /admin/officers error, trying /manager/officers/list", e);
+      console.warn("[AURA] fetchMergedRawOfficers error, trying /manager/officers/list", e);
     }
 
     try {
@@ -1060,12 +1186,12 @@ export const auraManagerAPI = {
   assignOfficers: (data: { manager_email: string; officer_emails: string[] }) =>
     auraClient.post("/manager/officers/assign", data),
 
-  // 16. Backward compatibility & UI helper endpoints - 100% Real from AURA
+  // 16. Backward compatibility & UI helper endpoints - 100% Real from AURA + Supabase Auth
   getOfficers: async (params?: { month?: string; manager_email?: string }) => {
     try {
-      const res = await auraClient.get<any[]>("/admin/officers");
-      if (Array.isArray(res.data) && res.data.length > 0) {
-        cachedOfficersList = res.data;
+      const merged = await fetchMergedRawOfficers();
+      if (merged.length > 0) {
+        cachedOfficersList = merged;
         const targetMonth = params?.month || new Date().toISOString().slice(0, 7);
 
         // Calculate next month ISO string for date range [targetMonth-01, nextMonth-01]
@@ -1121,7 +1247,7 @@ export const auraManagerAPI = {
 
         // Fetch monthly sessions in parallel for each officer to calculate true monthly kms
         const officers = await Promise.all(
-          res.data.map(async (o: any) => {
+          merged.map(async (o: any) => {
             let monthDistance = monthlyDistMap[o.user_id];
             // If direct Supabase returned no sessions for this user_id and monthlyDistMap is empty, fall back to backend
             if (monthDistance === undefined && o.user_id && isUUID(o.user_id)) {
