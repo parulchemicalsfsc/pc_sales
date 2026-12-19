@@ -1186,6 +1186,166 @@ def prepare_call_logs_export(db: SupabaseClient, start_date: str, end_date: str,
         ])
     return headers, rows, None
 
+
+def prepare_work_hour_export(
+    db: SupabaseClient,
+    start_date: str,
+    end_date: str,
+    telecaller_email: Optional[str] = None,
+    order_status: Optional[str] = None,
+    allowed_emails: Optional[Set[str]] = None,
+    role: Optional[str] = None,
+):
+    """
+    Build per-call Work Hour Report between start_date and end_date (IST).
+    Each call log row includes Number, Date, (Name if multi-user), Call In (start),
+    Call Out (form submit end), Total Time of that call, and running Cumulative Total Time.
+    KPI card reports Total Working Time across all calls in the filtered period.
+    """
+    next_day = get_next_day_str(end_date)
+    start_bound = f"{start_date}T00:00:00+05:30"
+    end_bound = f"{next_day}T00:00:00+05:30"
+
+    selected_email = (
+        normalize_email(telecaller_email)
+        if telecaller_email and telecaller_email.lower() != "all"
+        else None
+    )
+
+    query = (
+        db.table("call_logs")
+        .select("log_id, assignment_id, user_email, customer_id, called_at, time_taken")
+        .gte("called_at", start_bound)
+        .lt("called_at", end_bound)
+    )
+    if selected_email:
+        query = query.ilike("user_email", selected_email)
+
+    call_logs = filter_by_allowed_emails(fetch_all_paginated(query), "user_email", allowed_emails)
+
+    # Resolve user display names from app_users
+    users_name_map: Dict[str, str] = {}
+    try:
+        users_res = db.table("app_users").select("email, name").execute()
+        for u in (users_res.data or []):
+            em = normalize_email(u.get("email"))
+            if em:
+                users_name_map[em] = (u.get("name") or "").strip()
+    except Exception as e:
+        logger.warning(f"Failed to fetch app_users names for work hour export: {e}")
+
+    # Optional fallback lookup of CALL_START events for logs where time_taken is null
+    null_dur_logs = [l for l in call_logs if l.get("time_taken") is None]
+    call_starts_by_user: Dict[str, List[tuple]] = defaultdict(list)
+    if null_dur_logs:
+        try:
+            s_ist = datetime.strptime(start_date.strip(), "%Y-%m-%d").replace(tzinfo=IST)
+            e_ist = datetime.strptime(next_day.strip(), "%Y-%m-%d").replace(tzinfo=IST)
+            utc_start = s_ist.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+            utc_end = e_ist.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+            cs_query = (
+                db.table("activity_logs")
+                .select("user_email, entity_id, created_at")
+                .eq("action_type", "CALL_START")
+                .gte("created_at", utc_start)
+                .lt("created_at", utc_end)
+            )
+            if selected_email:
+                cs_query = cs_query.ilike("user_email", selected_email)
+            for act in filter_by_allowed_emails(fetch_all_paginated(cs_query), "user_email", allowed_emails):
+                em = normalize_email(act.get("user_email"))
+                dt_ist = _parse_dt_to_ist(act.get("created_at"))
+                if em and dt_ist:
+                    call_starts_by_user[em].append((dt_ist, act.get("entity_id")))
+        except Exception as e:
+            logger.warning(f"Failed to fetch CALL_START fallback for work hour export: {e}")
+
+    # Sort calls chronologically by form submit time (called_at)
+    parsed_calls = []
+    for log in call_logs:
+        call_out_ist = _parse_dt_to_ist(log.get("called_at"))
+        if not call_out_ist:
+            continue
+        parsed_calls.append((call_out_ist, log))
+    parsed_calls.sort(key=lambda item: (item[0], item[1].get("log_id") or 0))
+
+    include_name_col = selected_email is None
+    if include_name_col:
+        headers = ["Number", "Date", "Name", "Call In", "Call Out", "Total Time", "Cumulative Total Time"]
+    else:
+        headers = ["Number", "Date", "Call In", "Call Out", "Total Time", "Cumulative Total Time"]
+
+    rows: List[List[Any]] = []
+    cumulative_seconds = 0
+    active_users: Set[str] = set()
+
+    for idx, (call_out_ist, log) in enumerate(parsed_calls, start=1):
+        email = normalize_email(log.get("user_email"))
+        if email:
+            active_users.add(email)
+        raw_name = users_name_map.get(email, "")
+        user_display = raw_name if (raw_name and "@" not in raw_name) else extract_name_from_email(email)
+
+        raw_dur = log.get("time_taken")
+        if raw_dur is not None:
+            try:
+                dur_sec = max(int(round(float(raw_dur))), 0)
+            except Exception:
+                dur_sec = 0
+        else:
+            dur_sec = 0
+            # Try recovering from matching CALL_START within the same day (<= 1h)
+            cands = [
+                st for st, eid in call_starts_by_user.get(email, [])
+                if st <= call_out_ist
+                and st.date() == call_out_ist.date()
+                and (call_out_ist - st).total_seconds() <= 3600
+                and (eid is None or eid in (log.get("assignment_id"), log.get("customer_id")))
+            ]
+            if cands:
+                dur_sec = max(int(round((call_out_ist - max(cands)).total_seconds())), 0)
+
+        call_in_ist = call_out_ist - timedelta(seconds=dur_sec)
+        date_str = call_out_ist.strftime("%Y-%m-%d")
+        if call_in_ist.date() == call_out_ist.date():
+            call_in_str = call_in_ist.strftime("%I:%M:%S %p")
+        else:
+            call_in_str = call_in_ist.strftime("%Y-%m-%d %I:%M:%S %p")
+        call_out_str = call_out_ist.strftime("%I:%M:%S %p")
+
+        cumulative_seconds += dur_sec
+        total_time_str = format_call_duration_hms(dur_sec)
+        cumulative_str = format_call_duration_hms(cumulative_seconds)
+
+        if include_name_col:
+            rows.append([idx, date_str, user_display, call_in_str, call_out_str, total_time_str, cumulative_str])
+        else:
+            rows.append([idx, date_str, call_in_str, call_out_str, total_time_str, cumulative_str])
+
+    total_working_str = format_call_duration_hms(cumulative_seconds)
+    single_user_display = ""
+    if selected_email:
+        raw_sel = users_name_map.get(selected_email, "")
+        single_user_display = raw_sel if (raw_sel and "@" not in raw_sel) else extract_name_from_email(selected_email)
+
+    summary_cards = [
+        {"label": "Total Working Time", "value": total_working_str},
+        {"label": "Total Calls", "value": str(len(rows))},
+        {
+            "label": "User" if selected_email else "Active Users",
+            "value": single_user_display if selected_email else str(len(active_users)),
+        },
+        {"label": "Period", "value": f"{start_date} to {end_date}"},
+    ]
+
+    summary_paragraph = (
+        f"Detailed per-call Work Hour Report from {start_date} to {end_date}"
+        + (f" for {single_user_display}" if selected_email else f" across {len(active_users)} active users")
+        + f". Recorded {len(rows)} logged call(s) with a cumulative Total Working Time of {total_working_str}."
+    )
+
+    return headers, rows, summary_cards, summary_paragraph
+
 def prepare_notes_export(
     db: SupabaseClient,
     start_date: str,

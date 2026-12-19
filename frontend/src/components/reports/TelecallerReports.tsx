@@ -1544,6 +1544,8 @@ export default function TelecallerReports({ fixedEmail }: TelecallerReportsProps
               { key: "attendance", label: "Attendance Excel", format: "excel", color: "success" as const, icon: <ExcelIcon />, requiresUser: false },
               { key: "call-logs", label: "Call Logs PDF", format: "pdf", color: "secondary" as const, icon: <PdfIcon />, requiresUser: false },
               { key: "call-logs", label: "Call Logs Excel", format: "excel", color: "success" as const, icon: <ExcelIcon />, requiresUser: false },
+              { key: "work-hour", label: "Work Hour Report PDF", format: "pdf", color: "info" as const, icon: <PdfIcon />, requiresUser: false },
+              { key: "work-hour", label: "Work Hour Report Excel", format: "excel", color: "success" as const, icon: <ExcelIcon />, requiresUser: false },
               { key: "orders", label: "Orders PDF", format: "pdf", color: "warning" as const, icon: <PdfIcon />, requiresUser: false },
               { key: "orders", label: "Orders Excel", format: "excel", color: "success" as const, icon: <ExcelIcon />, requiresUser: false },
               { key: "notes", label: "Notes Report PDF", format: "pdf", color: "secondary" as const, icon: <PdfIcon />, requiresUser: false },

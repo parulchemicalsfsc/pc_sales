@@ -129,6 +129,12 @@ REPORT_THEMES = {
         "card_bg": "#F5F3FF",
         "card_border": "#DDD6FE",
     },
+    "work_hour": {
+        "primary_color": "#0F766E",
+        "header_bg": "0F766E",
+        "card_bg": "#F0FDFA",
+        "card_border": "#99F6E4",
+    },
 }
 
 class ReportGenerator:

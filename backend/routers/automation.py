@@ -1081,10 +1081,35 @@ def log_adhoc_call(
 
         # Always write a call_logs entry
         adhoc_time_taken = None
+        is_order_note_append = (body.notes or "").strip().endswith("[Order Placed]")
         entity_timer_key = f"{user_email}_entity_{body.entity_id}"
         if entity_timer_key in _CALL_TIMERS:
             start_dt = _CALL_TIMERS.pop(entity_timer_key)
-            adhoc_time_taken = min(max(int((datetime.now(pytz.utc) - start_dt).total_seconds()), 0), 86400)
+            if not is_order_note_append:
+                adhoc_time_taken = min(max(int((datetime.now(pytz.utc) - start_dt).total_seconds()), 0), 86400)
+        elif not is_order_note_append:
+            # Serverless DB fallback: look up latest CALL_START in activity_logs for this user + entity
+            try:
+                cs_res = (
+                    db.table("activity_logs")
+                    .select("created_at")
+                    .eq("user_email", user_email)
+                    .eq("action_type", "CALL_START")
+                    .eq("entity_id", body.entity_id)
+                    .order("created_at", desc=True)
+                    .limit(1)
+                    .execute()
+                )
+                if cs_res.data and cs_res.data[0].get("created_at"):
+                    raw_cs = str(cs_res.data[0]["created_at"]).replace("Z", "+00:00")
+                    cs_dt = datetime.fromisoformat(raw_cs)
+                    if cs_dt.tzinfo is None:
+                        cs_dt = cs_dt.replace(tzinfo=pytz.utc)
+                    elapsed = int((datetime.now(pytz.utc) - cs_dt).total_seconds())
+                    if 0 <= elapsed <= 43200:
+                        adhoc_time_taken = elapsed
+            except Exception as _cs_err:
+                logger.warning(f"[ADHOC-CALL] CALL_START fallback lookup failed: {_cs_err}")
 
         log_row = {
             "assignment_id": assignment_id,

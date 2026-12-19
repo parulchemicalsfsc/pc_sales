@@ -16,6 +16,7 @@ from services.telecaller_reports import (
     prepare_performance_export,
     prepare_attendance_export,
     prepare_call_logs_export,
+    prepare_work_hour_export,
     prepare_orders_export,
     prepare_notes_export,
     get_role_emails
@@ -1480,6 +1481,9 @@ def download_telecaller_report(
         elif report_type == "call-logs":
             res = prepare_call_logs_export(db, start_date, end_date, telecaller_email, order_status, allowed_emails=allowed_emails, role=role)
             title = f"{role_prefix} Call Logs Report" if role_prefix != "Performance" else "Call Logs Report"
+        elif report_type == "work-hour":
+            res = prepare_work_hour_export(db, start_date, end_date, telecaller_email, order_status, allowed_emails=allowed_emails, role=role)
+            title = f"{role_prefix} Work Hour Report" if role_prefix != "Performance" else "Work Hour Report"
         elif report_type == "orders":
             res = prepare_orders_export(db, start_date, end_date, telecaller_email, order_status, allowed_emails=allowed_emails, role=role)
             title = f"{role_prefix} User Order Details Report" if role_prefix != "Performance" else "User Order Details Report"
