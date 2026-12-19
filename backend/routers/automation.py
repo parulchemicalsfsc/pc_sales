@@ -1086,7 +1086,7 @@ def log_adhoc_call(
         if entity_timer_key in _CALL_TIMERS:
             start_dt = _CALL_TIMERS.pop(entity_timer_key)
             if not is_order_note_append:
-                adhoc_time_taken = min(max(int((datetime.now(pytz.utc) - start_dt).total_seconds()), 0), 86400)
+                adhoc_time_taken = min(max(int((datetime.now(pytz.utc) - start_dt).total_seconds()), 0), 900)
         elif not is_order_note_append:
             # Serverless DB fallback: look up latest CALL_START in activity_logs for this user + entity
             try:
@@ -1106,8 +1106,8 @@ def log_adhoc_call(
                     if cs_dt.tzinfo is None:
                         cs_dt = cs_dt.replace(tzinfo=pytz.utc)
                     elapsed = int((datetime.now(pytz.utc) - cs_dt).total_seconds())
-                    if 0 <= elapsed <= 43200:
-                        adhoc_time_taken = elapsed
+                    if 0 <= elapsed <= 86400:
+                        adhoc_time_taken = min(elapsed, 900)
             except Exception as _cs_err:
                 logger.warning(f"[ADHOC-CALL] CALL_START fallback lookup failed: {_cs_err}")
 
@@ -1256,8 +1256,8 @@ def update_call_status(
             except Exception as e:
                 logger.warning(f"Failed to parse call_started_at: {e}")
         
-        if time_taken and time_taken > 86400:
-            time_taken = 86400
+        if time_taken is not None:
+            time_taken = min(max(time_taken, 0), 900)
 
         # 4. Insert call log
         log_data = {
@@ -1742,6 +1742,8 @@ def get_telecaller_profile(
                     match = re.search(r"\[Time Taken: (\d+)s\]", log.get("notes", ""))
                     if match:
                         tt = int(match.group(1))
+                if tt is not None:
+                    tt = min(max(int(round(float(tt))), 0), 900)
 
                 ent_name = name_map.get(log.get("customer_id"), "Unknown")
                 call_durations.append({
@@ -3007,7 +3009,7 @@ def get_my_performance(
             call_q = call_q.lt("called_at", f"{next_day}T00:00:00+05:30")
         call_res = call_q.limit(10000).execute()
         for c in (call_res.data or []):
-            sec = int(round(c.get("time_taken") or 0))
+            sec = min(max(int(round(c.get("time_taken") or 0)), 0), 900)
             if sec > 0:
                 total_call_seconds += sec
                 called_at = c.get("called_at")

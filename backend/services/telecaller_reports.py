@@ -9,6 +9,18 @@ logger = logging.getLogger(__name__)
 
 VALID_ROLES = {"all", "telecaller", "sales_manager"}
 IST = timezone(timedelta(hours=5, minutes=30))
+MAX_CALL_DURATION_SECONDS = 900  # 15 minutes max per single call
+
+
+def cap_call_duration(seconds: Any) -> int:
+    """Clamp a single call duration to [0, 900] seconds (15 minutes max)."""
+    if seconds is None:
+        return 0
+    try:
+        val = int(round(float(seconds)))
+    except Exception:
+        return 0
+    return min(max(val, 0), MAX_CALL_DURATION_SECONDS)
 
 def format_duration_str(seconds: Optional[float]) -> str:
     if not seconds or seconds <= 0:
@@ -391,7 +403,7 @@ def get_telecaller_dashboard(
             
         time_taken = log.get("time_taken")
         if time_taken is not None:
-            tc_time[email] += int(round(time_taken))
+            tc_time[email] += cap_call_duration(time_taken)
             tc_time_count[email] += 1
 
     # Add emails from attendance & orders to all_telecallers
@@ -531,7 +543,7 @@ def get_telecaller_dashboard(
     rejected_orders = sum(1 for order in orders if (order.get("status") or "").strip().lower() == "rejected")
     unconfirmed_orders = sum(1 for order in orders if (order.get("status") or "").strip().lower() in ("unconfirmed", "pending"))
     
-    total_call_seconds = sum(log.get("time_taken") or 0 for log in call_logs)
+    total_call_seconds = sum(cap_call_duration(log.get("time_taken")) for log in call_logs)
     total_time_count = sum(tc_time_count.values())
     avg_duration_seconds = round((total_call_seconds / total_time_count) if total_time_count else 0, 1)
 
@@ -957,15 +969,12 @@ def build_daily_attendance_data(
         if d_str not in date_set:
             continue
         site_open_keys.add((email, d_str))
-        try:
-            dur = max(int(round(float(log.get("time_taken") or 0))), 0)
-        except Exception:
-            dur = 0
+        dur = cap_call_duration(log.get("time_taken"))
         working_sec_map[(email, d_str)] += dur
         submit_times_map[(email, d_str)].append(sub_ist)
 
-        # Reconstruct call button click timestamp cleanly when duration is normal (< 12h)
-        if 0 < dur < 43200:
+        # Reconstruct call button click timestamp from capped duration (<= 15m)
+        if dur > 0:
             reconstructed_start = sub_ist - timedelta(seconds=dur)
             if reconstructed_start.strftime("%Y-%m-%d") == d_str:
                 call_start_times_map[(email, d_str)].append(reconstructed_start)
@@ -1181,7 +1190,7 @@ def prepare_call_logs_export(db: SupabaseClient, start_date: str, end_date: str,
             extract_name_from_email(log.get("user_email", "")),
             customer_name,
             log.get("call_outcome", "") or "",
-            format_duration_str(log.get("time_taken", 0)),
+            format_duration_str(cap_call_duration(log.get("time_taken"))),
             log.get("notes", "") or ""
         ])
     return headers, rows, None
@@ -1288,22 +1297,19 @@ def prepare_work_hour_export(
 
         raw_dur = log.get("time_taken")
         if raw_dur is not None:
-            try:
-                dur_sec = max(int(round(float(raw_dur))), 0)
-            except Exception:
-                dur_sec = 0
+            dur_sec = cap_call_duration(raw_dur)
         else:
             dur_sec = 0
-            # Try recovering from matching CALL_START within the same day (<= 1h)
+            # Try recovering from matching CALL_START within the same day (<= 12h, capped at 15m)
             cands = [
                 st for st, eid in call_starts_by_user.get(email, [])
                 if st <= call_out_ist
                 and st.date() == call_out_ist.date()
-                and (call_out_ist - st).total_seconds() <= 3600
+                and (call_out_ist - st).total_seconds() <= 43200
                 and (eid is None or eid in (log.get("assignment_id"), log.get("customer_id")))
             ]
             if cands:
-                dur_sec = max(int(round((call_out_ist - max(cands)).total_seconds())), 0)
+                dur_sec = cap_call_duration((call_out_ist - max(cands)).total_seconds())
 
         call_in_ist = call_out_ist - timedelta(seconds=dur_sec)
         date_str = call_out_ist.strftime("%Y-%m-%d")
@@ -1627,7 +1633,7 @@ def build_python_telecaller_charts(
         if not period:
             continue
         calls_by_period[period] += 1
-        call_time_by_period[period] += (log.get("time_taken") or 0)
+        call_time_by_period[period] += cap_call_duration(log.get("time_taken"))
         
         outcome = (log.get("call_outcome") or "").lower()
         if "connect" in outcome:
@@ -1699,7 +1705,7 @@ def build_python_telecaller_charts(
     ]
 
     valid_logs = [log for log in call_logs if log.get("time_taken") is not None]
-    top_5_raw = sorted(valid_logs, key=lambda x: x.get("time_taken") or 0, reverse=True)[:5]
+    top_5_raw = sorted(valid_logs, key=lambda x: cap_call_duration(x.get("time_taken")), reverse=True)[:5]
 
     cust_ids = list({log.get("customer_id") for log in top_5_raw if log.get("customer_id")})
     cust_map = {}
@@ -1724,7 +1730,7 @@ def build_python_telecaller_charts(
     longest_calls = []
     for rank, log in enumerate(top_5_raw, 1):
         email = normalize_email(log.get("user_email", ""))
-        dur = log.get("time_taken") or 0
+        dur = cap_call_duration(log.get("time_taken"))
         cid = log.get("customer_id")
         
         display_name = users_map.get(email) or extract_name_from_email(email) or email
