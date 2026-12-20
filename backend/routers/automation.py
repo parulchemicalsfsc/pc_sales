@@ -59,6 +59,15 @@ class AdhocCallRequest(BaseModel):
 class ReorderAssignmentsRequest(BaseModel):
     assignment_ids: list[int]
 
+class CallOverrunReasonRequest(BaseModel):
+    assignment_id: Optional[int] = None
+    entity_id: Optional[int] = None
+    entity_type: Optional[str] = None
+    customer_name: Optional[str] = None
+    elapsed_minutes: int
+    reason: str
+    log_id: Optional[int] = None
+
 VALID_OUTCOMES = {'connected', 'not_reachable', 'callback', 'wrong_number', 'take_order'}
 
 # ─── Distribution Logic ──────────────────────────────────
@@ -981,6 +990,100 @@ def start_call_timer(
         raise HTTPException(status_code=500, detail="Failed to start call timer")
 
 
+@router.post("/submit-call-overrun-reason")
+def submit_call_overrun_reason(
+    body: CallOverrunReasonRequest,
+    user_email: str = Header(..., alias="x-user-email"),
+    db: SupabaseClient = Depends(get_db),
+):
+    """Record mandatory explanation when a telecaller call exceeds 15 minutes."""
+    clean_reason = (body.reason or "").strip()
+    if len(clean_reason) < 5:
+        raise HTTPException(
+            status_code=400,
+            detail="Please provide a valid reason (at least 5 characters) explaining why the call exceeded 15 minutes.",
+        )
+
+    elapsed_mins = max(int(body.elapsed_minutes or 15), 15)
+    norm_email = user_email.strip().lower()
+
+    # Resolve customer/entity name if not supplied
+    cust_label = (body.customer_name or "").strip() or "Unknown"
+    if cust_label == "Unknown" and body.entity_id:
+        try:
+            if body.entity_type == "customer":
+                r = db.table("customers").select("name").eq("customer_id", body.entity_id).execute()
+                if r.data and r.data[0].get("name"):
+                    cust_label = r.data[0]["name"]
+            else:
+                r = db.table("distributors").select("mantri_name").eq("distributor_id", body.entity_id).execute()
+                if r.data and r.data[0].get("mantri_name"):
+                    cust_label = r.data[0]["mantri_name"]
+        except Exception:
+            pass
+
+    # 1. If call_logs row already inserted, append overrun reason to its notes
+    if body.log_id:
+        try:
+            existing_log = (
+                db.table("call_logs")
+                .select("log_id, user_email, notes")
+                .eq("log_id", body.log_id)
+                .limit(1)
+                .execute()
+            )
+            if existing_log.data:
+                row = existing_log.data[0]
+                if (row.get("user_email") or "").strip().lower() == norm_email:
+                    tag = f"[Overrun Reason ({elapsed_mins}m): {clean_reason}]"
+                    prev_notes = (row.get("notes") or "").strip()
+                    if tag not in prev_notes:
+                        updated_notes = f"{prev_notes} | {tag}" if prev_notes else tag
+                        db.table("call_logs").eq("log_id", body.log_id).update({"notes": updated_notes}).execute()
+        except Exception as log_upd_err:
+            logger.warning(f"[OVERRUN] Failed to append overrun reason to call_log {body.log_id}: {log_upd_err}")
+
+    # 2. Log permanent activity record
+    try:
+        logger_service = get_activity_logger(db)
+        logger_service.log_activity(
+            user_email=user_email,
+            action_type="CALL_OVERRUN_REASON",
+            action_description=f"Call took {elapsed_mins} mins (>15m limit) for {cust_label}. Reason: {clean_reason}",
+            entity_type=body.entity_type or ("assignment" if body.assignment_id else "customer"),
+            entity_id=body.entity_id if body.entity_id is not None else body.assignment_id,
+            entity_name=cust_label,
+        )
+    except Exception as act_err:
+        logger.warning(f"[OVERRUN] Activity log failed: {act_err}")
+
+    # 3. Notify admins/developers
+    try:
+        caller_name = norm_email.split("@")[0]
+        u_res = db.table("app_users").select("name").ilike("email", norm_email).execute()
+        if u_res.data and u_res.data[0].get("name"):
+            caller_name = u_res.data[0]["name"]
+
+        from routers.notifications import create_notification_helper
+        admins_res = db.table("app_users").select("email").in_("role", ["admin", "developer"]).execute()
+        for admin in (admins_res.data or []):
+            if (admin.get("email") or "").strip().lower() != norm_email:
+                create_notification_helper(
+                    db,
+                    title=f"⏱️ Call Overrun ({elapsed_mins} mins)",
+                    message=f"{caller_name} took {elapsed_mins} mins on call with {cust_label}. Reason: {clean_reason}",
+                    notification_type="warning",
+                    user_email=admin["email"],
+                    entity_type="calling_assignment" if body.assignment_id else "customer",
+                    entity_id=body.assignment_id or body.entity_id,
+                    action_url="/reports",
+                )
+    except Exception as notif_err:
+        logger.warning(f"[OVERRUN] Admin notification failed: {notif_err}")
+
+    return {"message": "Overrun reason submitted", "elapsed_minutes": elapsed_mins}
+
+
 @router.post("/log-adhoc-call")
 def log_adhoc_call(
     body: AdhocCallRequest,
@@ -1081,12 +1184,14 @@ def log_adhoc_call(
 
         # Always write a call_logs entry
         adhoc_time_taken = None
+        raw_elapsed_seconds = None
         is_order_note_append = (body.notes or "").strip().endswith("[Order Placed]")
         entity_timer_key = f"{user_email}_entity_{body.entity_id}"
         if entity_timer_key in _CALL_TIMERS:
             start_dt = _CALL_TIMERS.pop(entity_timer_key)
             if not is_order_note_append:
-                adhoc_time_taken = min(max(int((datetime.now(pytz.utc) - start_dt).total_seconds()), 0), 900)
+                raw_elapsed_seconds = max(int((datetime.now(pytz.utc) - start_dt).total_seconds()), 0)
+                adhoc_time_taken = min(raw_elapsed_seconds, 900)
         elif not is_order_note_append:
             # Serverless DB fallback: look up latest CALL_START in activity_logs for this user + entity
             try:
@@ -1107,6 +1212,7 @@ def log_adhoc_call(
                         cs_dt = cs_dt.replace(tzinfo=pytz.utc)
                     elapsed = int((datetime.now(pytz.utc) - cs_dt).total_seconds())
                     if 0 <= elapsed <= 86400:
+                        raw_elapsed_seconds = elapsed
                         adhoc_time_taken = min(elapsed, 900)
             except Exception as _cs_err:
                 logger.warning(f"[ADHOC-CALL] CALL_START fallback lookup failed: {_cs_err}")
@@ -1126,12 +1232,15 @@ def log_adhoc_call(
         if body.survey_data:
             log_row["survey_data"] = body.survey_data
 
+        inserted_log_id = None
         try:
-            db.table("call_logs").insert(log_row).execute()
+            ins_log = db.table("call_logs").insert(log_row).execute()
+            inserted_log_id = (ins_log.data or [{}])[0].get("log_id")
         except Exception as e:
             if "time_taken" in log_row:
                 del log_row["time_taken"]
-                db.table("call_logs").insert(log_row).execute()
+                ins_log = db.table("call_logs").insert(log_row).execute()
+                inserted_log_id = (ins_log.data or [{}])[0].get("log_id")
             else:
                 raise e
 
@@ -1186,7 +1295,14 @@ def log_adhoc_call(
         except Exception as log_err:
             logger.warning(f"[ADHOC-CALL] Activity log failed (non-fatal): {log_err}")
 
-        return {"message": f"Call logged: {new_status}", "status": new_status, "assignment_id": assignment_id}
+        return {
+            "message": f"Call logged: {new_status}",
+            "status": new_status,
+            "assignment_id": assignment_id,
+            "call_log_id": inserted_log_id,
+            "raw_elapsed_seconds": raw_elapsed_seconds,
+            "exceeded_15_min": bool(raw_elapsed_seconds is not None and raw_elapsed_seconds > 900),
+        }
 
     except HTTPException:
         raise
@@ -1256,6 +1372,7 @@ def update_call_status(
             except Exception as e:
                 logger.warning(f"Failed to parse call_started_at: {e}")
         
+        raw_elapsed_seconds = time_taken
         if time_taken is not None:
             time_taken = min(max(time_taken, 0), 900)
 
@@ -1275,14 +1392,17 @@ def update_call_status(
         if time_taken is not None:
             log_data["time_taken"] = time_taken
 
+        inserted_log_id = None
         try:
-            db.table("call_logs").insert(log_data).execute()
+            ins_res = db.table("call_logs").insert(log_data).execute()
+            inserted_log_id = (ins_res.data or [{}])[0].get("log_id")
         except Exception as e:
             # Fallback if time_taken column doesn't exist yet
             if "time_taken" in log_data:
                 del log_data["time_taken"]
                 log_data["notes"] = f"[Time Taken: {time_taken}s] " + log_data["notes"]
-                db.table("call_logs").insert(log_data).execute()
+                ins_res = db.table("call_logs").insert(log_data).execute()
+                inserted_log_id = (ins_res.data or [{}])[0].get("log_id")
             else:
                 raise e
 
@@ -1515,7 +1635,13 @@ def update_call_status(
         except Exception as e:
             logger.error(f"Failed to log activity: {e}")
 
-        return {"message": "Call status updated", "status": new_status}
+        return {
+            "message": "Call status updated",
+            "status": new_status,
+            "call_log_id": inserted_log_id,
+            "raw_elapsed_seconds": raw_elapsed_seconds,
+            "exceeded_15_min": bool(raw_elapsed_seconds is not None and raw_elapsed_seconds > 900),
+        }
 
     except HTTPException:
         raise

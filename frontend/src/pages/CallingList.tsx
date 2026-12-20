@@ -69,6 +69,16 @@ import { automationAPI, customerAPI, distributorAPI, telecallerOrderAPI, product
 import { getProductRate } from "../utils/pricing";
 import { useAuth } from "../contexts/AuthContext";
 import { useTranslation } from "../hooks/useTranslation";
+import {
+  CALL_OVERRUN_LIMIT_SECONDS,
+  clearTrackedCall,
+  getCallElapsedSeconds,
+  getTrackedCall,
+  isCallOverrunLocked,
+  isTelecallerRole,
+  markSubmittedAwaitingReason,
+  startTrackedCall,
+} from "../utils/telecallerCallLock";
 // import { FEATURE_FLAGS } from "../config/featureFlags";
 import VoiceTextField from "../components/VoiceTextField";
 import MyPerformanceWidget from "../components/MyPerformanceWidget";
@@ -202,8 +212,51 @@ export default function CallingList() {
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
   const isDark = theme.palette.mode === "dark";
-  const { role, hasPermission } = useAuth();
+  const { user, role, hasPermission } = useAuth();
+  const isTelecaller = isTelecallerRole(role);
   const { t } = useTranslation();
+
+  const appendUnlockedOverrunNote = (rawNotes: string): string => {
+    if (!isTelecaller || !user?.email) return rawNotes;
+    const cur = getTrackedCall(user.email);
+    if (cur?.reasonSubmitted && cur.submittedReason) {
+      const tag = `[Overrun Reason (${cur.overrunMinutes || 15}m): ${cur.submittedReason}]`;
+      if (!rawNotes.includes(tag)) {
+        return rawNotes ? `${rawNotes} | ${tag}` : tag;
+      }
+    }
+    return rawNotes;
+  };
+
+  const finalizeCallLockOnSubmit = (
+    apiRes: any,
+    meta: { assignmentId?: number; entityId?: number; entityType?: string; customerName?: string; mobile?: string }
+  ) => {
+    if (!isTelecaller || !user?.email) return;
+    const cur = getTrackedCall(user.email);
+    if (cur?.reasonSubmitted) {
+      clearTrackedCall(user.email);
+      return;
+    }
+    const elapsedSec = cur ? getCallElapsedSeconds(cur) : (apiRes?.raw_elapsed_seconds || 0);
+    const exceeded = Boolean(apiRes?.exceeded_15_min) || elapsedSec > CALL_OVERRUN_LIMIT_SECONDS;
+    if (exceeded) {
+      const rawMins = apiRes?.raw_elapsed_seconds
+        ? Math.floor(apiRes.raw_elapsed_seconds / 60)
+        : Math.floor(elapsedSec / 60);
+      markSubmittedAwaitingReason(user.email, {
+        assignmentId: meta.assignmentId ?? cur?.assignmentId,
+        entityId: meta.entityId ?? cur?.entityId,
+        entityType: meta.entityType ?? cur?.entityType,
+        customerName: meta.customerName ?? cur?.customerName,
+        mobile: meta.mobile ?? cur?.mobile,
+        logId: apiRes?.call_log_id,
+        overrunMinutes: Math.max(rawMins, 15),
+      });
+    } else {
+      clearTrackedCall(user.email);
+    }
+  };
   const navigate = useNavigate();
 
   const [helpOpen, setHelpOpen] = useState(false);
@@ -703,6 +756,15 @@ export default function CallingList() {
   const handleCallButton = async (e: React.MouseEvent, a: Assignment) => {
     e.stopPropagation();
     if (a.mobile) window.open(`tel:${a.mobile}`, "_self");
+    if (isTelecaller && user?.email) {
+      startTrackedCall(user.email, {
+        assignmentId: a.assignment_id,
+        entityId: a.customer_id,
+        entityType: a.entity_type,
+        customerName: displayName(a),
+        mobile: a.mobile,
+      });
+    }
     
     // Start backend timer
     try {
@@ -727,6 +789,15 @@ export default function CallingList() {
   const handleFollowupCallButton = async (e: React.MouseEvent, item: any) => {
     e.stopPropagation();
     if (item.mobile) window.open(`tel:${item.mobile}`, "_self");
+    if (isTelecaller && user?.email) {
+      startTrackedCall(user.email, {
+        assignmentId: item.assignment_id,
+        entityId: item.customer_id,
+        entityType: item.entity_type,
+        customerName: displayName(item),
+        mobile: item.mobile,
+      });
+    }
     try {
       await automationAPI.startCallTimer(item.assignment_id);
     } catch (err) {
@@ -746,8 +817,16 @@ export default function CallingList() {
   const handleOrderConfirmationCallButton = (e: React.MouseEvent, order: any) => {
     e.stopPropagation();
     if (order.customer_mobile) window.open(`tel:${order.customer_mobile}`, "_self");
+    const entityType = order.customer_type?.toLowerCase() === "mantri" ? "distributor" : "customer";
+    if (isTelecaller && user?.email) {
+      startTrackedCall(user.email, {
+        entityId: order.customer_id,
+        entityType,
+        customerName: order.customer_name,
+        mobile: order.customer_mobile,
+      });
+    }
     if (order.customer_id) {
-      const entityType = order.customer_type?.toLowerCase() === "mantri" ? "distributor" : "customer";
       automationAPI.startCallTimer({ entity_id: order.customer_id, entity_type: entityType }).catch(() => {});
     }
     setTimeout(() => {
@@ -770,12 +849,19 @@ export default function CallingList() {
     try {
       setSubmitting(true);
       const entityType = orderCallItem.customer_type?.toLowerCase() === "mantri" ? "distributor" : "customer";
-      await automationAPI.logAdhocCall({
+      const orderCallNotes = appendUnlockedOverrunNote(notes || "");
+      const res = await automationAPI.logAdhocCall({
         entity_id: orderCallItem.customer_id,
         entity_type: entityType,
         call_outcome: outcome,
-        notes: notes || "",
+        notes: orderCallNotes,
         callback_date: outcome === "callback" ? (callbackDate ? `${callbackDate}+05:30` : undefined) : undefined,
+      });
+      finalizeCallLockOnSubmit(res, {
+        entityId: orderCallItem.customer_id,
+        entityType,
+        customerName: orderCallItem.customer_name,
+        mobile: orderCallItem.customer_mobile,
       });
       setToast({ msg: "Call logged successfully", sev: "success" });
       setDialogOpen(false);
@@ -881,18 +967,25 @@ export default function CallingList() {
     try {
       setSubmitting(true);
       const surveyJson = cleanQuestionnaireData(wizardState.questionnaire) || undefined;
+      finalNotes = appendUnlockedOverrunNote(finalNotes);
       if (isQuickCall) {
         // Quick call logging
         const qcItem = qcQueue[qcCurrentIndex];
         const entityType = role === "sales_manager" ? "distributor" : "customer";
         const entityId = entityType === "customer" ? qcItem.customer_id : qcItem.entity_id;
-        await automationAPI.logAdhocCall({
+        const res = await automationAPI.logAdhocCall({
           entity_id: entityId,
           entity_type: entityType,
           call_outcome: finalOutcome,
           notes: finalNotes,
           callback_date: followUpDateToSubmit,
           survey_data: surveyJson,
+        });
+        finalizeCallLockOnSubmit(res, {
+          entityId,
+          entityType,
+          customerName: qcItem.name,
+          mobile: qcItem.mobile,
         });
         setToast({ msg: "Call logged successfully", sev: "success" });
         // Next in queue
@@ -902,6 +995,14 @@ export default function CallingList() {
           if (nextItem) {
             const nextEntityType = role === "sales_manager" ? "distributor" : "customer";
             const nextEntityId = nextEntityType === "customer" ? nextItem.customer_id : nextItem.entity_id;
+            if (isTelecaller && user?.email) {
+              startTrackedCall(user.email, {
+                entityId: nextEntityId,
+                entityType: nextEntityType,
+                customerName: nextItem.name,
+                mobile: nextItem.mobile,
+              });
+            }
             if (nextEntityId) {
               automationAPI.startCallTimer({ entity_id: nextEntityId, entity_type: nextEntityType }).catch(() => {});
             }
@@ -920,13 +1021,20 @@ export default function CallingList() {
           load(pagination.page);
         }
       } else {
-        await automationAPI.updateCallStatus(
+        const res = await automationAPI.updateCallStatus(
           activeItem!.assignment_id, 
           finalOutcome, 
           finalNotes, 
           followUpDateToSubmit,
           surveyJson
         );
+        finalizeCallLockOnSubmit(res, {
+          assignmentId: activeItem!.assignment_id,
+          entityId: activeItem!.customer_id,
+          entityType: activeItem!.entity_type,
+          customerName: displayName(activeItem!),
+          mobile: activeItem!.mobile,
+        });
         setToast({ msg: "Call logged successfully", sev: "success" });
         setDialogOpen(false);
         setCallbackCallItem(null);
@@ -959,6 +1067,14 @@ export default function CallingList() {
     const firstItem = selectedItems[0];
     const firstEntityType = role === "sales_manager" ? "distributor" : "customer";
     const firstEntityId = firstEntityType === "customer" ? firstItem?.customer_id : firstItem?.entity_id;
+    if (isTelecaller && user?.email) {
+      startTrackedCall(user.email, {
+        entityId: firstEntityId,
+        entityType: firstEntityType,
+        customerName: firstItem?.name,
+        mobile: firstItem?.mobile,
+      });
+    }
     if (firstEntityId) {
       automationAPI.startCallTimer({ entity_id: firstEntityId, entity_type: firstEntityType }).catch(() => {});
     }
@@ -989,12 +1105,12 @@ export default function CallingList() {
     try {
       setSubmitting(true);
       const qNotes = formatQuestionnaireNotes(wizardState.questionnaire);
-      const callLogNotes = [
+      const callLogNotes = appendUnlockedOverrunNote([
         notes || "Initiating Order",
         interestedIntro ? "Intro F.S. Calcival: Yes" : "",
         interestedDetails ? `Details: ${interestedDetails}` : "",
         qNotes,
-      ].filter(Boolean).join(" | ");
+      ].filter(Boolean).join(" | "));
 
       const surveyJson = cleanQuestionnaireData(wizardState.questionnaire) || undefined;
       const followUpDateToSubmit = (enableFollowUp && callbackDate)
@@ -1002,17 +1118,30 @@ export default function CallingList() {
         : undefined;
 
       if (targetItem.assignment_id) {
-        await automationAPI.updateCallStatus(targetItem.assignment_id, "connected", callLogNotes, followUpDateToSubmit, surveyJson);
+        const res = await automationAPI.updateCallStatus(targetItem.assignment_id, "connected", callLogNotes, followUpDateToSubmit, surveyJson);
+        finalizeCallLockOnSubmit(res, {
+          assignmentId: targetItem.assignment_id,
+          entityId: targetItem.customer_id,
+          entityType: targetItem.entity_type,
+          customerName: displayName(targetItem),
+          mobile: targetItem.mobile,
+        });
       } else {
         const entityType = role === "sales_manager" ? "distributor" : "customer";
         const entityId = entityType === "customer" ? targetItem.customer_id : targetItem.entity_id;
-        await automationAPI.logAdhocCall({
+        const res = await automationAPI.logAdhocCall({
           entity_id: entityId,
           entity_type: entityType,
           call_outcome: "take_order",
           notes: callLogNotes,
           callback_date: followUpDateToSubmit,
           survey_data: surveyJson,
+        });
+        finalizeCallLockOnSubmit(res, {
+          entityId,
+          entityType,
+          customerName: displayName(targetItem),
+          mobile: targetItem.mobile,
         });
       }
       setDialogOpen(false);
@@ -2622,6 +2751,12 @@ export default function CallingList() {
         <DialogActions sx={{ px: 3, pb: 2.5, justifyContent: "space-between" }}>
           <Stack direction="row" spacing={1}>
             <Button onClick={() => { 
+              if (isTelecaller && user?.email) {
+                const cur = getTrackedCall(user.email);
+                if (cur && !isCallOverrunLocked(cur)) {
+                  clearTrackedCall(user.email);
+                }
+              }
               setDialogOpen(false); 
               setQcDialogOpen(false); 
               setOrderCallItem(null); 

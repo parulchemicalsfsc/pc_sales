@@ -844,6 +844,18 @@ export const automationAPI = {
     const response = await apiClient.post("/api/automation/start-call-timer", payload);
     return response.data;
   },
+  submitCallOverrunReason: async (payload: {
+    assignment_id?: number;
+    entity_id?: number;
+    entity_type?: string;
+    customer_name?: string;
+    elapsed_minutes: number;
+    reason: string;
+    log_id?: number;
+  }) => {
+    const response = await apiClient.post("/api/automation/submit-call-overrun-reason", payload);
+    return response.data;
+  },
   updateCallStatus: async (assignmentId: number, outcome: string, notes?: string, callbackDate?: string, surveyData?: any) => {
     const payload: any = {
       assignment_id: assignmentId,

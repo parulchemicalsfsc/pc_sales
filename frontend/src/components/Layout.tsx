@@ -73,11 +73,22 @@ import { useLanguageStore } from "../store/languageStore";
 import type { Language } from "../i18n/i18n";
 import { languages } from "../i18n/i18n";
 import { useAuth, supabase } from "../contexts/AuthContext";
-import { notificationsAPI, activityAPI } from "../services/api";
+import { notificationsAPI, activityAPI, automationAPI } from "../services/api";
 import { PERMISSIONS } from "../config/permissions";
 import useGoogleTranslate from "../hooks/useGoogleTranslate";
 import DutySheetPopup from "./DutySheetPopup";
 import ChangePasswordDialog from "./ChangePasswordDialog";
+import CallOverrunLockDialog from "./CallOverrunLockDialog";
+import {
+  ActiveTelecallerCall,
+  CALL_LOCK_EVENT,
+  clearTrackedCall,
+  getCallElapsedSeconds,
+  getTrackedCall,
+  isCallOverrunLocked,
+  isTelecallerRole,
+  markCallReasonSubmitted,
+} from "../utils/telecallerCallLock";
 
 const supportedLanguages = {
   en: {
@@ -399,6 +410,70 @@ export default function Layout({
   useSessionTracker({ userEmail: user?.email });
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
   const [passwordExpired, setPasswordExpired] = useState(false);
+
+  // ── 15-min Call Overrun Website Lock (Telecallers only) ──────────────────────
+  const isTelecaller = isTelecallerRole(role);
+  const [overrunCall, setOverrunCall] = useState<ActiveTelecallerCall | null>(null);
+  const [overrunElapsedSec, setOverrunElapsedSec] = useState(0);
+  const [overrunLocked, setOverrunLocked] = useState(false);
+
+  useEffect(() => {
+    if (!isTelecaller || !user?.email) {
+      setOverrunLocked(false);
+      setOverrunCall(null);
+      setOverrunElapsedSec(0);
+      return;
+    }
+
+    const evaluateLock = () => {
+      const current = getTrackedCall(user.email);
+      if (!current) {
+        setOverrunLocked(false);
+        setOverrunCall(null);
+        setOverrunElapsedSec(0);
+        return;
+      }
+      setOverrunCall(current);
+      setOverrunElapsedSec(getCallElapsedSeconds(current));
+      setOverrunLocked(isCallOverrunLocked(current));
+    };
+
+    evaluateLock();
+    const interval = setInterval(evaluateLock, 1000);
+    const onVisibility = () => {
+      if (!document.hidden) evaluateLock();
+    };
+    window.addEventListener(CALL_LOCK_EVENT, evaluateLock);
+    window.addEventListener("storage", evaluateLock);
+    window.addEventListener("focus", evaluateLock);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener(CALL_LOCK_EVENT, evaluateLock);
+      window.removeEventListener("storage", evaluateLock);
+      window.removeEventListener("focus", evaluateLock);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isTelecaller, user?.email]);
+
+  const handleUnlockCallOverrun = async (reason: string, elapsedMinutes: number) => {
+    if (!user?.email || !overrunCall) return;
+    await automationAPI.submitCallOverrunReason({
+      assignment_id: overrunCall.assignmentId,
+      entity_id: overrunCall.entityId,
+      entity_type: overrunCall.entityType,
+      customer_name: overrunCall.customerName,
+      elapsed_minutes: elapsedMinutes,
+      reason,
+      log_id: overrunCall.logId,
+    });
+    if (overrunCall.submittedAwaitingReason) {
+      clearTrackedCall(user.email);
+    } else {
+      markCallReasonSubmitted(user.email, reason, elapsedMinutes);
+    }
+  };
 
   useEffect(() => {
     // Password expiry policy is enforced ONLY for telecaller users
@@ -1690,6 +1765,16 @@ export default function Layout({
         onClose={() => setPasswordDialogOpen(false)}
         isMandatory={passwordExpired}
       />
+
+      {/* Mandatory 15+ min Call Overrun Website Lock (Telecallers only) */}
+      {isTelecaller && (
+        <CallOverrunLockDialog
+          open={overrunLocked}
+          activeCall={overrunCall}
+          elapsedSeconds={overrunElapsedSec}
+          onUnlock={handleUnlockCallOverrun}
+        />
+      )}
     </Box>
   );
 }
