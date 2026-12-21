@@ -57,6 +57,7 @@ import {
 
 import {
   auraManagerAPI,
+  ADMIN_MASTER_VILLAGE_EMAIL,
   lookupVillageCoordinates,
   GUJARAT_VILLAGE_COORDS,
 } from "../../services/auraApi";
@@ -96,20 +97,27 @@ export default function TerritoryAssignmentModal({
   const [saving, setSaving] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error" | "info"; msg: string } | null>(null);
 
-  // New Village Inputs
+  // New Village Inputs (Single & Bulk Group)
   const [newVillageName, setNewVillageName] = useState("");
   const [newTaluka, setNewTaluka] = useState("");
   const [newLat, setNewLat] = useState("");
   const [newLng, setNewLng] = useState("");
+  const [shareWithAllCustomers, setShareWithAllCustomers] = useState(true);
+
+  const [showBulkBox, setShowBulkBox] = useState(false);
+  const [bulkVillagesText, setBulkVillagesText] = useState("");
+  const [bulkTaluka, setBulkTaluka] = useState("Vadodara");
+  const [bulkDistrict, setBulkDistrict] = useState("Vadodara");
+  const [bulkSaving, setBulkSaving] = useState(false);
 
   // Select initial officer
   useEffect(() => {
     if (selectedOfficerEmail && selectedOfficerEmail !== "all") {
       setCurrentOfficerEmail(selectedOfficerEmail);
     } else if (officers.length > 0) {
-      setCurrentOfficerEmail(officers[0].email || officers[0].user_id || "yashdave182@gmail.com");
+      setCurrentOfficerEmail(officers[0].email || officers[0].user_id || ADMIN_MASTER_VILLAGE_EMAIL);
     } else {
-      setCurrentOfficerEmail("yashdave182@gmail.com");
+      setCurrentOfficerEmail(ADMIN_MASTER_VILLAGE_EMAIL);
     }
   }, [selectedOfficerEmail, officers, open]);
 
@@ -179,8 +187,8 @@ export default function TerritoryAssignmentModal({
     }
   };
 
-  // Add Village to list
-  const handleAddVillage = (
+  // Add Village to list (and optionally share with global Customer Addition directory)
+  const handleAddVillage = async (
     villageName = newVillageName,
     taluka = newTaluka,
     latStr = newLat,
@@ -194,34 +202,119 @@ export default function TerritoryAssignmentModal({
 
     // Check duplicate
     if (assignedVillages.some((v) => v.village_name.toLowerCase() === trimmed.toLowerCase())) {
-      setFeedback({ type: "info", msg: `"${trimmed}" is already assigned to this officer.` });
+      setFeedback({ type: "info", msg: `"${trimmed}" is already listed here.` });
       return;
     }
 
     const match = lookupVillageCoordinates(trimmed);
-    const finalLat = parseFloat(latStr) || match?.lat || 22.3072;
-    const finalLng = parseFloat(lngStr) || match?.lng || 73.1812;
-    const finalTaluka = taluka.trim() || match?.taluka || "Vadodara";
+    const fast = lookupVillageFast(trimmed);
+    const finalLat = parseFloat(latStr) || fast?.latitude || match?.lat || 22.3072;
+    const finalLng = parseFloat(lngStr) || fast?.longitude || match?.lng || 73.1812;
+    const finalTaluka = taluka.trim() || fast?.taluka || match?.taluka || "Vadodara";
+    const finalDistrict = fast?.district || match?.district || "Vadodara";
 
     const newItem: AssignedVillage = {
       officer_email: currentOfficerEmail,
       village_name: trimmed,
       taluka: finalTaluka,
+      district: finalDistrict,
       latitude: finalLat,
       longitude: finalLng,
     };
 
-    setAssignedVillages((prev) => [...prev, newItem]);
+    const nextList = [...assignedVillages, newItem];
+    setAssignedVillages(nextList);
     setNewVillageName("");
     setNewTaluka("");
     setNewLat("");
     setNewLng("");
-    setFeedback({ type: "success", msg: `Added ${trimmed} to assigned territory.` });
+
+    // Persist immediately to Supabase so Customers panel receives it instantly
+    await auraManagerAPI.saveAssignedVillages(currentOfficerEmail, [newItem]);
+    if (shareWithAllCustomers && currentOfficerEmail !== ADMIN_MASTER_VILLAGE_EMAIL) {
+      await auraManagerAPI.saveAssignedVillages(ADMIN_MASTER_VILLAGE_EMAIL, [
+        { ...newItem, officer_email: ADMIN_MASTER_VILLAGE_EMAIL },
+      ]);
+    }
+
+    setFeedback({
+      type: "success",
+      msg: `Added "${trimmed}" (${finalTaluka}) and synced immediately to Customer Addition panel.`,
+    });
+  };
+
+  // Parse bulk/group villages input
+  const parsedBulkNames = useMemo(() => {
+    return Array.from(
+      new Set(
+        bulkVillagesText
+          .split(/[\n,;]+/)
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0)
+      )
+    );
+  }, [bulkVillagesText]);
+
+  // Bulk / Group add multiple villages at once
+  const handleBulkAddVillages = async () => {
+    if (parsedBulkNames.length === 0) {
+      setFeedback({ type: "error", msg: "Enter at least one village name (separated by comma or new line)." });
+      return;
+    }
+    setBulkSaving(true);
+    setFeedback(null);
+    try {
+      const resolvedItems: AssignedVillage[] = [];
+      for (const vName of parsedBulkNames) {
+        if (assignedVillages.some((v) => v.village_name.toLowerCase() === vName.toLowerCase())) {
+          continue;
+        }
+        const fast = lookupVillageFast(vName);
+        const match = lookupVillageCoordinates(vName);
+        const dyn = !fast && !match ? await resolveVillageLocation(vName, bulkTaluka).catch(() => null) : null;
+        resolvedItems.push({
+          officer_email: currentOfficerEmail,
+          village_name: vName,
+          taluka: bulkTaluka.trim() || fast?.taluka || match?.taluka || dyn?.taluka || "Vadodara",
+          district: bulkDistrict.trim() || fast?.district || match?.district || dyn?.district || "Vadodara",
+          latitude: fast?.latitude ?? match?.lat ?? dyn?.latitude ?? 22.3072,
+          longitude: fast?.longitude ?? match?.lng ?? dyn?.longitude ?? 73.1812,
+        });
+      }
+
+      if (resolvedItems.length === 0) {
+        setFeedback({ type: "info", msg: "All entered villages are already present in this list." });
+        return;
+      }
+
+      setAssignedVillages((prev) => [...prev, ...resolvedItems]);
+      await auraManagerAPI.saveAssignedVillages(currentOfficerEmail, resolvedItems);
+      if (shareWithAllCustomers && currentOfficerEmail !== ADMIN_MASTER_VILLAGE_EMAIL) {
+        await auraManagerAPI.saveAssignedVillages(
+          ADMIN_MASTER_VILLAGE_EMAIL,
+          resolvedItems.map((it) => ({ ...it, officer_email: ADMIN_MASTER_VILLAGE_EMAIL }))
+        );
+      }
+
+      setBulkVillagesText("");
+      setFeedback({
+        type: "success",
+        msg: `Added ${resolvedItems.length} village(s) cleanly and synced to Customer Addition & Route Plan!`,
+      });
+    } catch {
+      setFeedback({ type: "error", msg: "Failed to add group of villages." });
+    } finally {
+      setBulkSaving(false);
+    }
   };
 
   // Remove Village
-  const handleRemoveVillage = (index: number) => {
+  const handleRemoveVillage = async (index: number) => {
+    const target = assignedVillages[index];
     setAssignedVillages((prev) => prev.filter((_, i) => i !== index));
+    if (target?.village_name) {
+      await auraManagerAPI.deleteAssignedVillage(currentOfficerEmail, target.village_name);
+    }
   };
 
   // Quick Preset Add
@@ -354,12 +447,15 @@ export default function TerritoryAssignmentModal({
                 select
                 fullWidth
                 size="small"
-                label="Select Field Officer"
+                label="Target Scope / Field Officer"
                 value={currentOfficerEmail}
                 onChange={(e) => {
                   setCurrentOfficerEmail(e.target.value);
                 }}
               >
+                <MenuItem value={ADMIN_MASTER_VILLAGE_EMAIL}>
+                  <strong>All Field Officers — Global Customer Directory</strong>
+                </MenuItem>
                 {officers.map((fo) => (
                   <MenuItem key={fo.user_id || fo.email} value={fo.email || fo.user_id}>
                     {fo.name} ({fo.email || fo.user_id})
@@ -488,7 +584,26 @@ export default function TerritoryAssignmentModal({
                   />
                 </Grid>
                 <Grid item xs={12}>
-                  <Box display="flex" justifyContent="flex-end">
+                  <Box display="flex" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={1}>
+                    <Box display="flex" alignItems="center" gap={1}>
+                      {currentOfficerEmail !== ADMIN_MASTER_VILLAGE_EMAIL && (
+                        <Chip
+                          size="small"
+                          color={shareWithAllCustomers ? "success" : "default"}
+                          variant={shareWithAllCustomers ? "filled" : "outlined"}
+                          label={shareWithAllCustomers ? "✓ Visible in Customer Add for All FOs" : "Only This Officer"}
+                          onClick={() => setShareWithAllCustomers((v) => !v)}
+                        />
+                      )}
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        onClick={() => setShowBulkBox((v) => !v)}
+                        sx={{ textTransform: "none", fontWeight: 700 }}
+                      >
+                        {showBulkBox ? "Hide Group Add" : "+ Add Group of Villages"}
+                      </Button>
+                    </Box>
                     <Button
                       variant="contained"
                       size="small"
@@ -497,11 +612,67 @@ export default function TerritoryAssignmentModal({
                       disabled={!newVillageName.trim()}
                       sx={{ textTransform: "none", fontWeight: 700 }}
                     >
-                      + Add to Territory
+                      + Add Village
                     </Button>
                   </Box>
                 </Grid>
               </Grid>
+
+              {showBulkBox && (
+                <Box mt={2} pt={2} borderTop="1px dashed" borderColor="divider">
+                  <Typography variant="subtitle2" fontWeight={700} color="primary.main" mb={1}>
+                    Bulk / Group Village Addition (Instant Sync to Customer Panel)
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary" display="block" mb={1.5}>
+                    Paste or type multiple village names separated by commas or new lines (e.g. Bakrol, Limbda, Kumetha, Pipaliya).
+                  </Typography>
+                  <Grid container spacing={1.5}>
+                    <Grid item xs={12}>
+                      <TextField
+                        fullWidth
+                        multiline
+                        rows={2}
+                        size="small"
+                        label="Group of Villages (comma or line separated)"
+                        placeholder="Bakrol, Limbda, Kumetha, Pipaliya"
+                        value={bulkVillagesText}
+                        onChange={(e) => setBulkVillagesText(e.target.value)}
+                      />
+                    </Grid>
+                    <Grid item xs={6} sm={4}>
+                      <TextField
+                        fullWidth
+                        size="small"
+                        label="Taluka"
+                        value={bulkTaluka}
+                        onChange={(e) => setBulkTaluka(e.target.value)}
+                      />
+                    </Grid>
+                    <Grid item xs={6} sm={4}>
+                      <TextField
+                        fullWidth
+                        size="small"
+                        label="District"
+                        value={bulkDistrict}
+                        onChange={(e) => setBulkDistrict(e.target.value)}
+                      />
+                    </Grid>
+                    <Grid item xs={12} sm={4} display="flex" alignItems="center" justifyContent="flex-end">
+                      <Button
+                        fullWidth
+                        variant="contained"
+                        color="secondary"
+                        onClick={handleBulkAddVillages}
+                        disabled={parsedBulkNames.length === 0 || bulkSaving}
+                        startIcon={bulkSaving ? <CircularProgress size={16} color="inherit" /> : <AddLocationIcon />}
+                        sx={{ textTransform: "none", fontWeight: 700, py: 1 }}
+                      >
+                        {bulkSaving ? "Adding..." : `Add ${parsedBulkNames.length} Villages`}
+                      </Button>
+                    </Grid>
+                  </Grid>
+                </Box>
+              )}
             </Paper>
 
             {/* Current Assigned Villages Table */}

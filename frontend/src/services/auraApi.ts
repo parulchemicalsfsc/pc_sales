@@ -684,6 +684,8 @@ export function lookupVillageCoordinates(villageName: string): { lat: number; ln
   return null;
 }
 
+export const ADMIN_MASTER_VILLAGE_EMAIL = "__ADMIN_MASTER__";
+
 // ─── Manager API Surface (v2.0.0) ─────────────────────────────────────────────
 
 export const auraManagerAPI = {
@@ -1413,7 +1415,7 @@ export const auraManagerAPI = {
   // Territory & Village Allocation
   getAssignedVillages: async (officerEmail?: string): Promise<AssignedVillage[]> => {
     try {
-      let url = `${AURA_SUPABASE_URL}/rest/v1/officer_assigned_villages?select=*&order=village_name.asc`;
+      let url = `${AURA_SUPABASE_URL}/rest/v1/officer_assigned_villages?is_active=eq.true&select=*&order=village_name.asc`;
       if (officerEmail) {
         url += `&officer_email=ilike.${encodeURIComponent(officerEmail.trim())}`;
       }
@@ -1423,8 +1425,10 @@ export const auraManagerAPI = {
           Authorization: `Bearer ${AURA_SUPABASE_ANON_KEY}`,
         },
       });
-      if (Array.isArray(res.data) && res.data.length > 0) {
-        return res.data;
+      if (Array.isArray(res.data)) {
+        if (res.data.length > 0 || officerEmail === ADMIN_MASTER_VILLAGE_EMAIL) {
+          return res.data;
+        }
       }
     } catch (_) {}
 
@@ -1443,7 +1447,7 @@ export const auraManagerAPI = {
     } catch (_) {}
 
     // Default territory villages for seamless experience
-    if (officerEmail) {
+    if (officerEmail && officerEmail !== ADMIN_MASTER_VILLAGE_EMAIL) {
       return [
         { officer_email: officerEmail, village_name: "Gorwa", taluka: "Vadodara", latitude: 22.3364, longitude: 73.1610 },
         { officer_email: officerEmail, village_name: "Gotri", taluka: "Vadodara", latitude: 22.3168, longitude: 73.1492 },
@@ -1454,44 +1458,76 @@ export const auraManagerAPI = {
     return [];
   },
 
+  deleteAssignedVillage: async (officerEmail: string, villageName: string): Promise<boolean> => {
+    const email = officerEmail === ADMIN_MASTER_VILLAGE_EMAIL ? ADMIN_MASTER_VILLAGE_EMAIL : officerEmail.toLowerCase().trim();
+    try {
+      await axios.delete(
+        `${AURA_SUPABASE_URL}/rest/v1/officer_assigned_villages?officer_email=eq.${encodeURIComponent(email)}&village_name=ilike.${encodeURIComponent(villageName.trim())}`,
+        {
+          headers: {
+            apikey: AURA_SUPABASE_SERVICE_ROLE_KEY,
+            Authorization: `Bearer ${AURA_SUPABASE_SERVICE_ROLE_KEY}`,
+          },
+        }
+      );
+      const stored = localStorage.getItem("aura_officer_assigned_villages");
+      if (stored) {
+        const existing: AssignedVillage[] = JSON.parse(stored);
+        const filtered = existing.filter(
+          (v) => !(v.officer_email.toLowerCase() === email.toLowerCase() && v.village_name.toLowerCase() === villageName.trim().toLowerCase())
+        );
+        localStorage.setItem("aura_officer_assigned_villages", JSON.stringify(filtered));
+      }
+      return true;
+    } catch (e) {
+      console.warn("[AURA] deleteAssignedVillage note:", e);
+      return false;
+    }
+  },
+
   saveAssignedVillages: async (officerEmail: string, villages: AssignedVillage[]): Promise<boolean> => {
-    const email = officerEmail.toLowerCase().trim();
+    const email = officerEmail === ADMIN_MASTER_VILLAGE_EMAIL ? ADMIN_MASTER_VILLAGE_EMAIL : officerEmail.toLowerCase().trim();
     // Cache to localStorage
     try {
       const stored = localStorage.getItem("aura_officer_assigned_villages");
       const existing: AssignedVillage[] = stored ? JSON.parse(stored) : [];
-      const filtered = existing.filter((v) => v.officer_email.toLowerCase() !== email);
+      const filtered = existing.filter((v) => v.officer_email.toLowerCase() !== email.toLowerCase());
       const updated = [...filtered, ...villages.map((v) => ({ ...v, officer_email: email }))];
       localStorage.setItem("aura_officer_assigned_villages", JSON.stringify(updated));
       localStorage.setItem("aura_territory_setup_completed", "true");
     } catch (_) {}
 
-    // Upsert to Supabase
+    if (villages.length === 0) return true;
+
+    // Batch upsert to Supabase
     try {
-      for (const v of villages) {
+      const nowIso = new Date().toISOString();
+      const rows = villages.map((v) => {
         const coords = lookupVillageCoordinates(v.village_name);
-        await axios.post(
-          `${AURA_SUPABASE_URL}/rest/v1/officer_assigned_villages`,
-          {
-            officer_email: email,
-            officer_name: v.officer_name || email.split("@")[0],
-            village_name: v.village_name.trim(),
-            taluka: v.taluka || coords?.taluka || "Vadodara",
-            district: v.district || coords?.district || "Gujarat",
-            latitude: v.latitude ?? coords?.lat ?? null,
-            longitude: v.longitude ?? coords?.lng ?? null,
-            is_active: true,
-            updated_at: new Date().toISOString(),
+        return {
+          officer_email: email,
+          officer_name: email === ADMIN_MASTER_VILLAGE_EMAIL ? "All Officers (Admin Directory)" : (v.officer_name || email.split("@")[0]),
+          village_name: v.village_name.trim(),
+          taluka: v.taluka || coords?.taluka || "Vadodara",
+          district: v.district || coords?.district || "Vadodara",
+          latitude: v.latitude ?? coords?.lat ?? null,
+          longitude: v.longitude ?? coords?.lng ?? null,
+          is_active: true,
+          updated_at: nowIso,
+        };
+      });
+
+      await axios.post(
+        `${AURA_SUPABASE_URL}/rest/v1/officer_assigned_villages?on_conflict=officer_email,village_name`,
+        rows,
+        {
+          headers: {
+            apikey: AURA_SUPABASE_SERVICE_ROLE_KEY,
+            Authorization: `Bearer ${AURA_SUPABASE_SERVICE_ROLE_KEY}`,
+            Prefer: "resolution=merge-duplicates",
           },
-          {
-            headers: {
-              apikey: AURA_SUPABASE_SERVICE_ROLE_KEY,
-              Authorization: `Bearer ${AURA_SUPABASE_SERVICE_ROLE_KEY}`,
-              Prefer: "resolution=merge-duplicates",
-            },
-          }
-        );
-      }
+        }
+      );
       return true;
     } catch (e) {
       console.warn("[AURA] Supabase saveAssignedVillages note:", e);
