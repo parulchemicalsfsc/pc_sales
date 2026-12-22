@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
 
+import pytz
 import requests
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from models import (
@@ -45,6 +46,31 @@ ALLOWED_ACTIVITY_TYPES = {
     "Other",
 }
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
+MONTH_REGEX = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+IST = pytz.timezone("Asia/Kolkata")
+
+
+def compute_month_range_utc(month_str: str) -> tuple[str, str]:
+    """
+    Validate a 'YYYY-MM' month string and return (start_utc_iso, end_utc_iso)
+    representing [start of month 00:00:00 IST, start of next month 00:00:00 IST)
+    converted to URL-safe UTC ISO-8601 strings ending with 'Z'.
+    """
+    cleaned = (month_str or "").strip()
+    if not MONTH_REGEX.match(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid month '{month_str}'. Format must be YYYY-MM (01-12).",
+        )
+    year, month = int(cleaned[:4]), int(cleaned[5:7])
+    next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+
+    start_ist = IST.localize(datetime(year, month, 1, 0, 0, 0))
+    end_ist = IST.localize(datetime(next_year, next_month, 1, 0, 0, 0))
+
+    start_utc = start_ist.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_utc = end_ist.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return start_utc, end_utc
 
 
 # ─── Validation Helpers ───────────────────────────────────────────────────────
@@ -1173,6 +1199,7 @@ def get_recruitment_leads(
     category_id: Optional[int] = Query(None, description="Filter by category ID"),
     search: Optional[str] = Query(None, description="Search candidate name, phone, email, lead_code"),
     follow_up: Optional[str] = Query(None, description="Filter: overdue, today, upcoming, or has_follow_up"),
+    month: Optional[str] = Query(None, description="Filter created_at by month (YYYY-MM in IST)"),
     is_archived: bool = Query(False, description="Filter archived candidates"),
     limit: int = Query(25, ge=1, le=100, description="Page limit"),
     offset: int = Query(0, ge=0, description="Page offset"),
@@ -1187,6 +1214,10 @@ def get_recruitment_leads(
             query = query.eq("status", status_filter)
         if category_id is not None:
             query = query.eq("category_id", category_id)
+
+        if month and month.strip():
+            start_utc, end_utc = compute_month_range_utc(month)
+            query = query.gte("created_at", start_utc).lt("created_at", end_utc)
 
         if follow_up:
             today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")

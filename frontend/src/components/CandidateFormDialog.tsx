@@ -90,6 +90,15 @@ const INDIAN_STATES = [
 
 const AVAILABLE_LANGUAGES = ["Gujarati", "Hindi", "English", "Marathi"];
 
+const RELOCATION_OPTIONS = [
+  "Yes - Anywhere",
+  "Within State Only",
+  "No",
+  "Onsite",
+  "Remote",
+  "Open for Discussion",
+];
+
 interface CandidateFormDialogProps {
   open: boolean;
   onClose: () => void;
@@ -1038,10 +1047,18 @@ export default function CandidateFormDialog({
                       setFormData({ ...formData, willing_to_relocate: e.target.value })
                     }
                   >
-                    <MenuItem value="Yes - Anywhere">Yes - Anywhere</MenuItem>
-                    <MenuItem value="Within State Only">Within State Only</MenuItem>
-                    <MenuItem value="No - Local Only">No - Local Only</MenuItem>
-                    <MenuItem value="Open for Discussion">Open for Discussion</MenuItem>
+                    {/* Preserve historical values (e.g. "No - Local Only") safely in edit mode */}
+                    {formData.willing_to_relocate &&
+                      !RELOCATION_OPTIONS.includes(formData.willing_to_relocate) && (
+                        <MenuItem value={formData.willing_to_relocate}>
+                          {formData.willing_to_relocate} (Legacy)
+                        </MenuItem>
+                      )}
+                    {RELOCATION_OPTIONS.map((opt) => (
+                      <MenuItem key={opt} value={opt}>
+                        {opt}
+                      </MenuItem>
+                    ))}
                   </Select>
                 </FormControl>
               </Grid>

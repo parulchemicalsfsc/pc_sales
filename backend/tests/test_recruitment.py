@@ -2283,6 +2283,134 @@ class TestRecruitmentQualificationManagement(unittest.TestCase):
         self.assertEqual(self.client.delete("/api/recruitment/qualifications/2", headers=self.headers).status_code, 503)
 
 
+class TestRecruitmentMonthFilterAndScreening(unittest.TestCase):
+    """Test IST month-wise candidate filtering and screening options compatibility."""
+
+    JWT_SECRET = "test-month-filter-jwt-secret-key-at-least-32-chars"
+
+    def setUp(self):
+        clear_token_cache()
+        clear_user_permission_cache()
+        self.env_patcher = patch.dict(os.environ, {"SUPABASE_JWT_SECRET": self.JWT_SECRET})
+        self.env_patcher.start()
+
+        self.app = FastAPI()
+        self.app.include_router(router, prefix="/api/recruitment")
+        self.captured_calls = []
+        self.mock_db = MagicMock()
+        self.app_user_rows = [{"email": "hr@parulchem.com", "role": "hr_&_administration", "is_active": True}]
+        self.app.dependency_overrides[get_db] = lambda: self.mock_db
+        self.client = TestClient(self.app)
+        self.headers = {"Authorization": f"Bearer {self._make_token('hr@parulchem.com')}"}
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        clear_token_cache()
+        clear_user_permission_cache()
+
+    def _make_token(self, email: str) -> str:
+        now = int(time.time())
+        return jwt.encode(
+            {"sub": f"uid-{email}", "email": email, "aud": "authenticated", "exp": now + 3600},
+            self.JWT_SECRET,
+            algorithm="HS256",
+        )
+
+    def test_compute_month_range_utc_boundaries(self):
+        from routers.recruitment import compute_month_range_utc
+
+        # Standard month (IST is UTC+05:30)
+        start, end = compute_month_range_utc("2026-11")
+        self.assertEqual(start, "2026-10-31T18:30:00Z")
+        self.assertEqual(end, "2026-11-30T18:30:00Z")
+
+        # December -> January year rollover
+        start_dec, end_dec = compute_month_range_utc("2026-12")
+        self.assertEqual(start_dec, "2026-11-30T18:30:00Z")
+        self.assertEqual(end_dec, "2026-12-31T18:30:00Z")
+
+        # Leap year February (2024) vs non-leap (2026)
+        self.assertEqual(compute_month_range_utc("2024-02"), ("2024-01-31T18:30:00Z", "2024-02-29T18:30:00Z"))
+        self.assertEqual(compute_month_range_utc("2026-02"), ("2026-01-31T18:30:00Z", "2026-02-28T18:30:00Z"))
+
+        # Invalid month formats -> 422
+        for bad in ["2026-00", "2026-13", "26-11", "2026/11", "invalid"]:
+            with self.subTest(month=bad):
+                with self.assertRaises(HTTPException) as ctx:
+                    compute_month_range_utc(bad)
+                self.assertEqual(ctx.exception.status_code, 422)
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_get_leads_with_month_and_combined_filters(self, mock_perms):
+        mock_perms.return_value = {"view_recruitment"}
+
+        qb = MagicMock()
+        qb.select.return_value = qb
+        qb.eq.side_effect = lambda col, val: (self.captured_calls.append(("eq", col, val)), qb)[1]
+        qb.gte.side_effect = lambda col, val: (self.captured_calls.append(("gte", col, val)), qb)[1]
+        qb.lt.side_effect = lambda col, val: (self.captured_calls.append(("lt", col, val)), qb)[1]
+        qb.or_.side_effect = lambda expr: (self.captured_calls.append(("or", expr)), qb)[1]
+        qb.order.return_value = qb
+        qb.range.side_effect = lambda s, e: (self.captured_calls.append(("range", s, e)), qb)[1]
+        qb.execute.return_value = MagicMock(data=[{"lead_id": 1, "created_at": "2026-11-10T05:00:00Z"}], count=1)
+
+        self.mock_db.table.side_effect = lambda t: (
+            MockQueryBuilder(select_data=self.app_user_rows) if t == "app_users" else qb
+        )
+
+        # Combined month + status + category + search + pagination
+        res = self.client.get(
+            "/api/recruitment/leads?month=2026-11&status=Shortlisted&category_id=3&search=ramesh&limit=10&offset=20",
+            headers=self.headers,
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["total"], 1)
+        self.assertIn(("gte", "created_at", "2026-10-31T18:30:00Z"), self.captured_calls)
+        self.assertIn(("lt", "created_at", "2026-11-30T18:30:00Z"), self.captured_calls)
+        self.assertIn(("eq", "status", "Shortlisted"), self.captured_calls)
+        self.assertIn(("eq", "category_id", 3), self.captured_calls)
+        self.assertIn(("range", 20, 29), self.captured_calls)
+
+        # Invalid month -> 422
+        self.assertEqual(
+            self.client.get("/api/recruitment/leads?month=2026-99", headers=self.headers).status_code,
+            422,
+        )
+
+        # All Months (no month param) -> no created_at range filter applied
+        self.captured_calls.clear()
+        res_all = self.client.get("/api/recruitment/leads", headers=self.headers)
+        self.assertEqual(res_all.status_code, 200)
+        self.assertFalse(any(c[0] in ("gte", "lt") for c in self.captured_calls))
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_screening_options_round_trip_including_legacy(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment"}
+
+        for val in ["No", "Onsite", "Remote", "No - Local Only"]:
+            with self.subTest(willing_to_relocate=val):
+                lead_qb = MockQueryBuilder(
+                    select_data=[{"lead_id": 10, "status": "Lead Generated"}],
+                    update_return=[{
+                        "lead_id": 10,
+                        "status": "Lead Generated",
+                        "questionnaire_responses": {"willing_to_relocate": val},
+                    }],
+                )
+                self.mock_db.table.side_effect = lambda t, q=lead_qb: (
+                    MockQueryBuilder(select_data=self.app_user_rows) if t == "app_users" else q
+                )
+                res = self.client.patch(
+                    "/api/recruitment/leads/10",
+                    json={"questionnaire_responses": {"willing_to_relocate": val}},
+                    headers=self.headers,
+                )
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(
+                    res.json()["questionnaire_responses"]["willing_to_relocate"], val
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
 

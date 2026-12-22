@@ -89,6 +89,40 @@ const STATUS_COLOR_MAP: Record<RecruitmentStatus, "info" | "primary" | "warning"
   "Rejected": "error",
 };
 
+const MONTH_OPTIONS = [
+  { value: "01", label: "January" },
+  { value: "02", label: "February" },
+  { value: "03", label: "March" },
+  { value: "04", label: "April" },
+  { value: "05", label: "May" },
+  { value: "06", label: "June" },
+  { value: "07", label: "July" },
+  { value: "08", label: "August" },
+  { value: "09", label: "September" },
+  { value: "10", label: "October" },
+  { value: "11", label: "November" },
+  { value: "12", label: "December" },
+];
+
+const getCurrentIstYear = (): number => {
+  const istStr = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  return Number(istStr.slice(0, 4)) || new Date().getFullYear();
+};
+
+const formatCreatedDate = (iso?: string | null): string => {
+  if (!iso) return "—";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "—";
+  return dt
+    .toLocaleDateString("en-GB", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      timeZone: "Asia/Kolkata",
+    })
+    .replace("Sept", "Sep");
+};
+
 interface TabPanelProps {
   children?: React.ReactNode;
   index: number;
@@ -149,6 +183,16 @@ export default function RecruitmentWorkspace() {
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState<string>("");
   const [followUpFilter, setFollowUpFilter] = useState<string>("");
+  const [monthFilter, setMonthFilter] = useState<string>("all");
+  const currentIstYear = getCurrentIstYear();
+  const [yearFilter, setYearFilter] = useState<number>(currentIstYear);
+  const yearOptions = [
+    currentIstYear + 1,
+    currentIstYear,
+    currentIstYear - 1,
+    currentIstYear - 2,
+    currentIstYear - 3,
+  ];
 
   // Request race condition and unmount prevention
   const latestRequestIdRef = useRef<number>(0);
@@ -272,6 +316,7 @@ export default function RecruitmentWorkspace() {
         status: statusFilter,
         category_id: categoryFilter ? Number(categoryFilter) : undefined,
         follow_up: (followUpFilter as any) || undefined,
+        month: monthFilter && monthFilter !== "all" ? `${yearFilter}-${monthFilter}` : undefined,
         limit: paginationModel.pageSize,
         offset,
       });
@@ -308,6 +353,8 @@ export default function RecruitmentWorkspace() {
     statusFilter,
     categoryFilter,
     followUpFilter,
+    monthFilter,
+    yearFilter,
   ]);
 
   useEffect(() => {
@@ -492,11 +539,17 @@ export default function RecruitmentWorkspace() {
     setStatusFilter("");
     setCategoryFilter("");
     setFollowUpFilter("");
+    setMonthFilter("all");
+    setYearFilter(currentIstYear);
     setPaginationModel((prev) => ({ ...prev, page: 0 }));
   };
 
   const hasActiveFilters = Boolean(
-    searchTerm.trim() || statusFilter || categoryFilter || followUpFilter
+    searchTerm.trim() ||
+      statusFilter ||
+      categoryFilter ||
+      followUpFilter ||
+      monthFilter !== "all"
   );
 
   // ── DataGrid Columns ───────────────────────────────────────────────────────
@@ -610,6 +663,16 @@ export default function RecruitmentWorkspace() {
           />
         );
       },
+    },
+    {
+      field: "created_at",
+      headerName: "Created At",
+      width: 130,
+      renderCell: (params: GridRenderCellParams<RecruitmentLead, string | null>) => (
+        <Typography variant="body2" color="text.secondary">
+          {formatCreatedDate(params.value)}
+        </Typography>
+      ),
     },
     {
       field: "resume_url",
@@ -817,7 +880,7 @@ export default function RecruitmentWorkspace() {
         <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
           <Grid container spacing={2} alignItems="center">
             {/* Search Input */}
-            <Grid item xs={12} sm={6} md={3.5}>
+            <Grid item xs={12} sm={6} md={4}>
               <TextField
                 fullWidth
                 size="small"
@@ -857,7 +920,7 @@ export default function RecruitmentWorkspace() {
             </Grid>
 
             {/* Category Filter */}
-            <Grid item xs={12} sm={6} md={2.5}>
+            <Grid item xs={12} sm={6} md={3}>
               <FormControl fullWidth size="small">
                 <InputLabel>{t("recruitment.category", "Category")}</InputLabel>
                 <Select
@@ -899,9 +962,59 @@ export default function RecruitmentWorkspace() {
               </FormControl>
             </Grid>
 
+            {/* Month Filter (created_at, IST) */}
+            <Grid item xs={12} sm={6} md={2.5}>
+              <FormControl fullWidth size="small">
+                <InputLabel id="recruitment-month-filter-label">
+                  {t("recruitment.month", "Month")}
+                </InputLabel>
+                <Select
+                  labelId="recruitment-month-filter-label"
+                  value={monthFilter}
+                  label={t("recruitment.month", "Month")}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setMonthFilter(next || "all");
+                    setPaginationModel((p) => ({ ...p, page: 0 }));
+                  }}
+                >
+                  <MenuItem value="all">{t("recruitment.allMonths", "All Months")}</MenuItem>
+                  {MONTH_OPTIONS.map((m) => (
+                    <MenuItem key={m.value} value={m.value}>
+                      {m.label}
+                    </MenuItem>
+                  ))}
+                </Select>
+              </FormControl>
+            </Grid>
+
+            {/* Year Filter */}
+            <Grid item xs={12} sm={6} md={1.5}>
+              <FormControl fullWidth size="small" disabled={monthFilter === "all"}>
+                <InputLabel id="recruitment-year-filter-label">
+                  {t("recruitment.year", "Year")}
+                </InputLabel>
+                <Select
+                  labelId="recruitment-year-filter-label"
+                  value={yearFilter}
+                  label={t("recruitment.year", "Year")}
+                  onChange={(e) => {
+                    setYearFilter(Number(e.target.value));
+                    setPaginationModel((p) => ({ ...p, page: 0 }));
+                  }}
+                >
+                  {yearOptions.map((yr) => (
+                    <MenuItem key={yr} value={yr}>
+                      {yr}
+                    </MenuItem>
+                  ))}
+                </Select>
+              </FormControl>
+            </Grid>
+
             {/* Clear Button */}
             {hasActiveFilters && (
-              <Grid item xs={12} md={1} sx={{ display: "flex", justifyContent: "flex-end" }}>
+              <Grid item xs={12} md={8} sx={{ display: "flex", justifyContent: "flex-end" }}>
                 <Tooltip title="Clear All Filters">
                   <Button
                     size="small"

@@ -164,6 +164,7 @@ export interface RecruitmentLeadFilterParams {
   category_id?: number | string;
   search?: string;
   follow_up?: "overdue" | "today" | "upcoming" | "has_follow_up" | "all" | "";
+  month?: string;
   is_archived?: boolean;
   limit?: number;
   offset?: number;
@@ -390,6 +391,7 @@ export const recruitmentService = {
     }
     if (params.search?.trim()) cleanParams.search = params.search.trim();
     if (params.follow_up) cleanParams.follow_up = params.follow_up;
+    if (params.month?.trim()) cleanParams.month = params.month.trim();
     if (params.is_archived !== undefined) cleanParams.is_archived = params.is_archived;
     if (params.limit !== undefined) cleanParams.limit = params.limit;
     if (params.offset !== undefined) cleanParams.offset = params.offset;
