@@ -36,7 +36,6 @@ import type { Customer } from "../types";
 import { useTranslation } from "../hooks/useTranslation";
 import PermissionGate from "../components/PermissionGate";
 import { PERMISSIONS } from "../config/permissions";
-import { useVoiceAgentStore } from "../store/voiceAgentStore";
 import TerritoryAssignmentModal from "../components/territory/TerritoryAssignmentModal";
 import { ADMIN_MASTER_VILLAGE_EMAIL } from "../services/auraApi";
 
@@ -103,61 +102,6 @@ export default function Customers() {
   useEffect(() => {
     loadCustomers();
   }, [paginationModel.page, paginationModel.pageSize, debouncedSearchTerm]);
-
-  const pendingVoiceForm = useVoiceAgentStore((s) => s.pendingForm);
-  const clearVoiceForm = useVoiceAgentStore((s) => s.clearPendingForm);
-  const pendingVoiceFilter = useVoiceAgentStore((s) => s.pendingFilter);
-  const clearVoiceFilter = useVoiceAgentStore((s) => s.clearPendingFilter);
-  const pendingVoiceAction = useVoiceAgentStore((s) => s.pendingPageAction);
-  const clearVoiceAction = useVoiceAgentStore((s) => s.clearPendingPageAction);
-
-  useEffect(() => {
-    if (pendingVoiceForm?.formType === "customer_create") {
-      const d = pendingVoiceForm.data || {};
-      setEditingCustomer(null);
-      setPhoneError("");
-      setFormData({
-        customer_code: "",
-        name: d.name || "",
-        mobile: d.mobile || "",
-        village: d.village || "",
-        taluka: d.taluka || "",
-        district: d.district || "",
-        state: d.state || (regions.includes("Gujarat") ? "Gujarat" : (regions[0] || "Gujarat")),
-        adhar_no: "",
-        status: "Active",
-      });
-      setOpenDialog(true);
-      clearVoiceForm(pendingVoiceForm.id);
-    }
-  }, [pendingVoiceForm, clearVoiceForm, regions]);
-
-  useEffect(() => {
-    if (pendingVoiceFilter?.route === "/customers") {
-      setSearchTerm(pendingVoiceFilter.filters?.searchTerm || "");
-      clearVoiceFilter(pendingVoiceFilter.id);
-    }
-  }, [pendingVoiceFilter, clearVoiceFilter]);
-
-  useEffect(() => {
-    if (pendingVoiceAction?.route === "/customers" && pendingVoiceAction.action === "open_edit_customer" && !loading) {
-      const target = (pendingVoiceAction.target || "").toLowerCase().trim();
-      const match = target
-        ? customers.find(
-            (c) =>
-              c.name?.toLowerCase().includes(target) ||
-              c.mobile?.includes(target) ||
-              c.customer_code?.toLowerCase().includes(target),
-          )
-        : undefined;
-      if (match) {
-        handleOpenDialog(match);
-      } else if (target) {
-        setSearchTerm(pendingVoiceAction.target || "");
-      }
-      clearVoiceAction(pendingVoiceAction.id);
-    }
-  }, [pendingVoiceAction, loading, customers, clearVoiceAction]);
 
   const loadCustomers = async () => {
     try {
