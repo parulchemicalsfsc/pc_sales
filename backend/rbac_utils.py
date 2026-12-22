@@ -35,7 +35,11 @@ TOKEN_CACHE_MAX_TTL = 300  # 5 minutes max cache per verified token
 _PERMISSION_CACHE: Dict[str, Dict] = {}
 CACHE_TTL_SECONDS = 600  # 10 minutes per user
 
-RECRUITMENT_PERMISSIONS = {"view_recruitment", "manage_recruitment"}
+RECRUITMENT_PERMISSIONS = {
+    "view_recruitment",
+    "manage_recruitment",
+    "manage_recruitment_categories",
+}
 
 
 def clear_token_cache() -> None:
@@ -353,7 +357,8 @@ def verify_permission(required_permission: str, require_token: Optional[bool] = 
     """
     Dependency generator for protecting individual endpoints with RBAC and secure token verification.
 
-    For recruitment permissions (view_recruitment, manage_recruitment), require_token defaults to True.
+    For recruitment permissions (view_recruitment, manage_recruitment, manage_recruitment_categories),
+    require_token defaults to True.
     For legacy permissions, require_token defaults to False to prevent breaking un-migrated modules.
     """
     if require_token is None:

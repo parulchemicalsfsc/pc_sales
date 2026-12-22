@@ -60,8 +60,27 @@ export interface RecruitmentCategory {
   description?: string | null;
   display_order?: number;
   is_active: boolean;
+  candidate_count?: number;
+  updated_leads_count?: number;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface CreateRecruitmentCategoryPayload {
+  name: string;
+  description?: string | null;
+}
+
+export interface UpdateRecruitmentCategoryPayload {
+  name?: string;
+  description?: string | null;
+}
+
+export interface DeleteRecruitmentCategoryResponse {
+  deleted: boolean;
+  category_id: number;
+  name: string;
+  message: string;
 }
 
 export interface RecruitmentLead {
@@ -173,22 +192,78 @@ export type UpdateCandidatePayload = Partial<CreateCandidatePayload> & {
 
 // ── Service ──────────────────────────────────────────────────────────────────
 
+const normalizeCategory = (cat: any): RecruitmentCategory => ({
+  ...cat,
+  category_id: cat.category_id,
+  category_name: cat.category_name || cat.name || "",
+  name: cat.name || cat.category_name || "",
+  description: cat.description ?? null,
+  is_active: cat.is_active ?? true,
+  candidate_count:
+    typeof cat.candidate_count === "number" ? cat.candidate_count : undefined,
+  updated_leads_count:
+    typeof cat.updated_leads_count === "number"
+      ? cat.updated_leads_count
+      : undefined,
+});
+
 export const recruitmentService = {
   /**
-   * Fetch active recruitment categories.
+   * Fetch recruitment categories.
+   * Default call fetches active categories (view_recruitment).
+   * Setting includeInactive or includeCounts requires manage_recruitment_categories.
    */
-  getCategories: async (includeInactive = false): Promise<RecruitmentCategory[]> => {
+  getCategories: async (
+    includeInactive = false,
+    includeCounts = false
+  ): Promise<RecruitmentCategory[]> => {
+    const params: Record<string, boolean> = {};
+    if (includeInactive) params.include_inactive = true;
+    if (includeCounts) params.include_counts = true;
+
     const res = await apiClient.get<any[]>("/api/recruitment/categories", {
-      params: { include_inactive: includeInactive },
+      params,
     });
-    const items = res.data || [];
-    return items.map((cat: any) => ({
-      ...cat,
-      category_id: cat.category_id,
-      category_name: cat.category_name || cat.name || "",
-      name: cat.name || cat.category_name || "",
-      is_active: cat.is_active ?? true,
-    }));
+    return (res.data || []).map(normalizeCategory);
+  },
+
+  /**
+   * Create a new recruitment category (manage_recruitment_categories required).
+   */
+  createCategory: async (
+    payload: CreateRecruitmentCategoryPayload
+  ): Promise<RecruitmentCategory> => {
+    const res = await apiClient.post<any>("/api/recruitment/categories", payload);
+    return normalizeCategory(res.data);
+  },
+
+  /**
+   * Rename a recruitment category and/or update its description
+   * (manage_recruitment_categories required). Backend atomically syncs
+   * candidate category_name values on rename.
+   */
+  updateCategory: async (
+    categoryId: number,
+    payload: UpdateRecruitmentCategoryPayload
+  ): Promise<RecruitmentCategory> => {
+    const res = await apiClient.patch<any>(
+      `/api/recruitment/categories/${categoryId}`,
+      payload
+    );
+    return normalizeCategory(res.data);
+  },
+
+  /**
+   * Delete a recruitment category only when no candidates are assigned
+   * (manage_recruitment_categories required).
+   */
+  deleteCategory: async (
+    categoryId: number
+  ): Promise<DeleteRecruitmentCategoryResponse> => {
+    const res = await apiClient.delete<DeleteRecruitmentCategoryResponse>(
+      `/api/recruitment/categories/${categoryId}`
+    );
+    return res.data;
   },
 
   /**

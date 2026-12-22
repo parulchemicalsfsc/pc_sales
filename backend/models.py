@@ -465,6 +465,16 @@ class RecruitmentCategory(BaseModel):
     updated_at: Optional[str] = None
 
 
+class RecruitmentCategoryCreate(BaseModel):
+    name: str
+    description: Optional[str] = None
+
+
+class RecruitmentCategoryUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+
+
 class RecruitmentLeadBase(BaseModel):
     candidate_name: str
     email: Optional[str] = None

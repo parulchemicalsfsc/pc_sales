@@ -12,15 +12,18 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
 
+import requests
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from models import (
     RecruitmentCategory,
+    RecruitmentCategoryCreate,
+    RecruitmentCategoryUpdate,
     RecruitmentLeadCreate,
     RecruitmentLeadUpdate,
     RecruitmentActivityCreate,
     RecruitmentStatusChange,
 )
-from rbac_utils import verify_permission
+from rbac_utils import get_user_permissions, verify_permission
 from supabase_db import SupabaseClient, get_db
 
 logger = logging.getLogger(__name__)
@@ -158,6 +161,78 @@ def validate_activity_type(act_type: Optional[str]) -> str:
     return matched
 
 
+def validate_category_name(name: Optional[str]) -> str:
+    """Trim recruitment category name and reject empty or whitespace-only values."""
+    if name is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Category name is required",
+        )
+    cleaned = name.strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Category name cannot be empty or whitespace only",
+        )
+    return cleaned
+
+
+def _format_category_response(cat: dict) -> dict:
+    """Normalize category response shape while preserving all DB columns."""
+    item = dict(cat)
+    if "category_name" not in item or item.get("category_name") is None:
+        item["category_name"] = item.get("name", "")
+    return item
+
+
+def _extract_postgrest_error(exc: Exception) -> tuple[Optional[int], Optional[str], str]:
+    """
+    Extract (http_status, pg_or_postgrest_code, message) from a requests.HTTPError
+    raised by SupabaseClient / PostgREST.
+    """
+    http_status = None
+    code = None
+    message = str(exc)
+
+    response = getattr(exc, "response", None)
+    if response is not None:
+        http_status = getattr(response, "status_code", None)
+        try:
+            payload = response.json()
+            if isinstance(payload, dict):
+                code = payload.get("code")
+                message = payload.get("message") or payload.get("detail") or message
+        except Exception:
+            text = getattr(response, "text", None)
+            if text:
+                message = text
+
+    return http_status, code, message
+
+
+def find_duplicate_category(
+    db: SupabaseClient,
+    name: str,
+    exclude_category_id: Optional[int] = None,
+) -> Optional[dict]:
+    """
+    Case-insensitive, whitespace-trimmed duplicate check for recruitment categories.
+    Performed in Python instead of PostgREST ilike so wildcard characters ('%', '_')
+    in user input are matched literally. The DB unique index on LOWER(TRIM(name))
+    enforces concurrency safety.
+    """
+    normalized_target = name.strip().lower()
+    res = db.table("recruitment_categories").select("category_id, name").execute()
+    for row in (res.data or []):
+        row_id = row.get("category_id")
+        if exclude_category_id is not None and row_id == exclude_category_id:
+            continue
+        existing_name = (row.get("name") or "").strip().lower()
+        if existing_name == normalized_target:
+            return row
+    return None
+
+
 def resolve_category(db: SupabaseClient, category_id: Optional[int]) -> tuple[Optional[int], str]:
     """
     Validate category existence in recruitment_categories and return (category_id, category_name).
@@ -227,31 +302,368 @@ def find_duplicate_candidates(
 
 # ─── Endpoints ────────────────────────────────────────────────────────────────
 
-@router.get("/categories", dependencies=[Depends(verify_permission("view_recruitment"))])
+@router.get("/categories")
 def get_recruitment_categories(
+    include_inactive: bool = Query(
+        False,
+        description="Include inactive categories (requires manage_recruitment_categories permission)",
+    ),
+    include_counts: bool = Query(
+        False,
+        description="Include assigned candidate counts per category (requires manage_recruitment_categories permission)",
+    ),
+    current_user: str = Depends(verify_permission("view_recruitment")),
     db: SupabaseClient = Depends(get_db),
 ):
-    """List active recruitment categories."""
+    """
+    List recruitment categories.
+    Default behavior returns active categories ordered by name for users with
+    'view_recruitment'. Requesting inactive categories or candidate counts
+    requires 'manage_recruitment_categories'.
+    """
+    if include_inactive or include_counts:
+        perms = get_user_permissions(current_user, db)
+        if "manage_recruitment_categories" not in perms:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied. Missing permission: 'manage_recruitment_categories'.",
+            )
+
     try:
-        res = (
-            db.table("recruitment_categories")
-            .select("*")
-            .eq("is_active", True)
-            .order("name")
-            .execute()
-        )
-        categories = []
-        for cat in (res.data or []):
-            item = dict(cat)
-            if "category_name" not in item:
-                item["category_name"] = item.get("name", "")
-            categories.append(item)
+        query = db.table("recruitment_categories").select("*")
+        if not include_inactive:
+            query = query.eq("is_active", True)
+        res = query.order("name").execute()
+
+        categories = [_format_category_response(cat) for cat in (res.data or [])]
+
+        if include_counts:
+            for item in categories:
+                cat_id = item.get("category_id")
+                if cat_id is None:
+                    item["candidate_count"] = 0
+                    continue
+                cnt_res = (
+                    db.table("recruitment_leads")
+                    .select("lead_id", count="exact")
+                    .eq("category_id", cat_id)
+                    .limit(1)
+                    .execute()
+                )
+                item["candidate_count"] = (
+                    cnt_res.count if cnt_res.count is not None else len(cnt_res.data or [])
+                )
+
         return categories
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[RECRUITMENT] Error fetching recruitment categories: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Error fetching recruitment categories: {str(e)}",
+        )
+
+
+@router.post("/categories", status_code=status.HTTP_201_CREATED)
+def create_recruitment_category(
+    payload: RecruitmentCategoryCreate,
+    current_user: str = Depends(verify_permission("manage_recruitment_categories")),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    Create a new recruitment category.
+    Requires 'manage_recruitment_categories' permission and a valid Bearer JWT.
+    Trims the category name, rejects empty names, and prevents case-insensitive
+    / whitespace duplicates.
+    """
+    clean_name = validate_category_name(payload.name)
+    clean_description = payload.description.strip() if payload.description else None
+    if clean_description == "":
+        clean_description = None
+
+    try:
+        duplicate = find_duplicate_category(db, clean_name)
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error checking duplicate category '{clean_name}': {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error validating recruitment category uniqueness",
+        )
+
+    if duplicate:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A recruitment category named '{duplicate.get('name')}' already exists.",
+        )
+
+    try:
+        res = db.table("recruitment_categories").insert({
+            "name": clean_name,
+            "description": clean_description,
+            "is_active": True,
+        }).execute()
+        if not res.data:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to create recruitment category",
+            )
+        logger.info(f"[RECRUITMENT] Category '{clean_name}' created by {current_user}")
+        return _format_category_response(res.data[0])
+    except HTTPException:
+        raise
+    except requests.HTTPError as http_err:
+        http_status, code, message = _extract_postgrest_error(http_err)
+        if code == "23505" or http_status == 409:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A recruitment category named '{clean_name}' already exists.",
+            )
+        if code == "22023" or code == "23514":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=message or "Invalid recruitment category data.",
+            )
+        logger.error(f"[RECRUITMENT] HTTP error creating category '{clean_name}': {message}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error creating recruitment category: {message}",
+        )
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error creating recruitment category '{clean_name}': {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error creating recruitment category: {str(e)}",
+        )
+
+
+@router.patch("/categories/{category_id}")
+def update_recruitment_category(
+    category_id: int,
+    payload: RecruitmentCategoryUpdate,
+    current_user: str = Depends(verify_permission("manage_recruitment_categories")),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    Rename a recruitment category and/or update its description.
+    Requires 'manage_recruitment_categories' permission and a valid Bearer JWT.
+
+    When 'name' is provided, delegates to the PostgreSQL RPC
+    'rename_recruitment_category' so updating recruitment_categories.name and
+    synchronizing recruitment_leads.category_name happen atomically in one
+    database transaction while preserving category_id.
+    """
+    update_fields = payload.model_dump(exclude_unset=True)
+    if not update_fields:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="At least one field ('name' or 'description') must be provided.",
+        )
+
+    has_name = "name" in update_fields
+    has_description = "description" in update_fields
+
+    clean_description = None
+    if has_description:
+        raw_desc = update_fields["description"]
+        if raw_desc is not None:
+            stripped = raw_desc.strip()
+            clean_description = stripped if stripped else None
+
+    if has_name:
+        clean_name = validate_category_name(update_fields["name"])
+
+        try:
+            duplicate = find_duplicate_category(db, clean_name, exclude_category_id=category_id)
+        except Exception as e:
+            logger.error(f"[RECRUITMENT] Error checking duplicate category '{clean_name}': {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database error validating recruitment category uniqueness",
+            )
+
+        if duplicate:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A recruitment category named '{duplicate.get('name')}' already exists.",
+            )
+
+        try:
+            rpc_res = db.rpc(
+                "rename_recruitment_category",
+                {
+                    "p_category_id": category_id,
+                    "p_new_name": clean_name,
+                    "p_description": clean_description,
+                    "p_update_description": has_description,
+                },
+            )
+            if isinstance(rpc_res, list):
+                rpc_res = rpc_res[0] if rpc_res else None
+            if not rpc_res:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Failed to rename recruitment category",
+                )
+            logger.info(
+                f"[RECRUITMENT] Category {category_id} renamed to '{clean_name}' "
+                f"by {current_user} (synced {rpc_res.get('updated_leads_count', 0)} lead(s))"
+            )
+            return _format_category_response(rpc_res)
+        except HTTPException:
+            raise
+        except requests.HTTPError as http_err:
+            http_status, code, message = _extract_postgrest_error(http_err)
+            if code == "P0002":
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Recruitment category with id {category_id} not found.",
+                )
+            if code == "23505" or http_status == 409:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A recruitment category named '{clean_name}' already exists.",
+                )
+            if code == "22023":
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=message or "Category name cannot be empty.",
+                )
+            if code == "PGRST202":
+                logger.error(
+                    "[RECRUITMENT] RPC 'rename_recruitment_category' not found. "
+                    "Apply add_recruitment_category_management.sql migration."
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=(
+                        "Atomic category rename database function is not installed yet. "
+                        "Apply the recruitment category management migration first."
+                    ),
+                )
+            logger.error(f"[RECRUITMENT] HTTP error renaming category {category_id}: {message}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Database error renaming recruitment category: {message}",
+            )
+        except Exception as e:
+            logger.error(f"[RECRUITMENT] Error renaming category {category_id}: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Database error renaming recruitment category: {str(e)}",
+            )
+
+    # Description-only update (does not affect category name or recruitment_leads)
+    try:
+        existing_res = (
+            db.table("recruitment_categories")
+            .select("category_id")
+            .eq("category_id", category_id)
+            .execute()
+        )
+        if not existing_res.data:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Recruitment category with id {category_id} not found.",
+            )
+
+        res = (
+            db.table("recruitment_categories")
+            .eq("category_id", category_id)
+            .update({
+                "description": clean_description,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+            .execute()
+        )
+        if not res.data:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to update recruitment category {category_id}",
+            )
+        logger.info(f"[RECRUITMENT] Category {category_id} description updated by {current_user}")
+        return _format_category_response(res.data[0])
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error updating category {category_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error updating recruitment category: {str(e)}",
+        )
+
+
+@router.delete("/categories/{category_id}")
+def delete_recruitment_category(
+    category_id: int,
+    current_user: str = Depends(verify_permission("manage_recruitment_categories")),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    Permanently delete a recruitment category ONLY when no candidates (active or
+    archived) are assigned to it.
+    Requires 'manage_recruitment_categories' permission and a valid Bearer JWT.
+
+    Delegates to the PostgreSQL RPC 'delete_recruitment_category', which holds a
+    row-level FOR UPDATE lock on the category row to prevent concurrent candidate
+    creation from racing with deletion and triggering ON DELETE SET NULL.
+    """
+    try:
+        rpc_res = db.rpc("delete_recruitment_category", {"p_category_id": category_id})
+        if isinstance(rpc_res, list):
+            rpc_res = rpc_res[0] if rpc_res else None
+        if not rpc_res:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to delete recruitment category",
+            )
+        cat_name = rpc_res.get("name", "")
+        logger.info(f"[RECRUITMENT] Category {category_id} ('{cat_name}') deleted by {current_user}")
+        return {
+            "deleted": True,
+            "category_id": rpc_res.get("category_id", category_id),
+            "name": cat_name,
+            "message": f"Category '{cat_name}' deleted successfully.",
+        }
+    except HTTPException:
+        raise
+    except requests.HTTPError as http_err:
+        http_status, code, message = _extract_postgrest_error(http_err)
+        if code == "P0002":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Recruitment category with id {category_id} not found.",
+            )
+        if code == "23503":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=message or (
+                    "Cannot delete this category because candidates are assigned to it. "
+                    "Reassign those candidates to another category first."
+                ),
+            )
+        if code == "PGRST202":
+            logger.error(
+                "[RECRUITMENT] RPC 'delete_recruitment_category' not found. "
+                "Apply add_recruitment_category_management.sql migration."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Safe category deletion database function is not installed yet. "
+                    "Apply the recruitment category management migration first."
+                ),
+            )
+        logger.error(f"[RECRUITMENT] HTTP error deleting category {category_id}: {message}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error deleting recruitment category: {message}",
+        )
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error deleting category {category_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error deleting recruitment category: {str(e)}",
         )
 
 

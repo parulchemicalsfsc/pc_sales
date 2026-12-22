@@ -1568,6 +1568,354 @@ class TestRecruitmentHrRbac(unittest.TestCase):
         self.assertEqual(perms_fallback, {"view_recruitment", "manage_recruitment"})
 
 
+class TestRecruitmentCategoryManagement(unittest.TestCase):
+    """Test recruitment category management endpoints, permissions, atomicity, and safety."""
+
+    JWT_SECRET = "test-category-jwt-secret-key-at-least-32-chars"
+
+    def setUp(self):
+        clear_token_cache()
+        clear_user_permission_cache()
+        self.env_patcher = patch.dict(os.environ, {"SUPABASE_JWT_SECRET": self.JWT_SECRET})
+        self.env_patcher.start()
+
+        self.app = FastAPI()
+        self.app.include_router(router, prefix="/api/recruitment")
+        self.mock_db = MagicMock()
+        self.categories = [
+            {
+                "category_id": 1,
+                "name": "Sales Executive",
+                "description": "Field sales roles",
+                "is_active": True,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+            {
+                "category_id": 2,
+                "name": "Telecaller",
+                "description": None,
+                "is_active": False,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+        ]
+        self.app_user_rows = [{"email": "hr@parulchem.com", "role": "hr_&_administration", "is_active": True}]
+
+        def table_router(table_name):
+            if table_name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if table_name == "recruitment_categories":
+                return MockQueryBuilder(select_data=list(self.categories))
+            if table_name == "recruitment_leads":
+                return MockQueryBuilder(select_data=[{"lead_id": 10}], count=3)
+            return MockQueryBuilder(select_data=[])
+
+        self.mock_db.table.side_effect = table_router
+        self.app.dependency_overrides[get_db] = lambda: self.mock_db
+        self.client = TestClient(self.app)
+        self.headers = {"Authorization": f"Bearer {self._make_token('hr@parulchem.com')}"}
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        clear_token_cache()
+        clear_user_permission_cache()
+
+    def _make_token(self, email: str) -> str:
+        now = int(time.time())
+        return jwt.encode(
+            {"sub": f"uid-{email}", "email": email, "aud": "authenticated", "exp": now + 3600},
+            self.JWT_SECRET,
+            algorithm="HS256",
+        )
+
+    @staticmethod
+    def _make_http_error(status_code: int, code: str, message: str):
+        import requests
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.json.return_value = {"code": code, "message": message}
+        resp.text = message
+        return requests.HTTPError(message, response=resp)
+
+    def test_permission_requires_bearer_token(self):
+        from rbac_utils import RECRUITMENT_PERMISSIONS
+        self.assertIn("manage_recruitment_categories", RECRUITMENT_PERMISSIONS)
+
+        # Missing Bearer token (even with x-user-email header) -> 401
+        spoof_headers = {"x-user-email": "admin@parulchem.com"}
+        self.assertEqual(
+            self.client.post("/api/recruitment/categories", json={"name": "New"}, headers=spoof_headers).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.patch("/api/recruitment/categories/1", json={"name": "Renamed"}, headers=spoof_headers).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.delete("/api/recruitment/categories/1", headers=spoof_headers).status_code,
+            401,
+        )
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_category_management_is_permission_based_not_role_based(self, mock_perms):
+        # HR without manage_recruitment_categories -> 403
+        mock_perms.return_value = {"view_recruitment", "manage_recruitment"}
+        self.assertEqual(
+            self.client.post("/api/recruitment/categories", json={"name": "Ops"}, headers=self.headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.patch("/api/recruitment/categories/1", json={"name": "Ops"}, headers=self.headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.delete("/api/recruitment/categories/1", headers=self.headers).status_code,
+            403,
+        )
+
+        # Custom role WITH manage_recruitment_categories -> allowed (no hardcoded role check)
+        custom_email = "custom@parulchem.com"
+        self.app_user_rows = [{"email": custom_email, "role": "custom_coordinator", "is_active": True}]
+        mock_perms.return_value = {"manage_recruitment_categories"}
+        custom_headers = {"Authorization": f"Bearer {self._make_token(custom_email)}"}
+
+        res = self.client.post(
+            "/api/recruitment/categories",
+            json={"name": "Plant Operator"},
+            headers=custom_headers,
+        )
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.json()["name"], "Plant Operator")
+        self.assertEqual(res.json()["category_name"], "Plant Operator")
+
+    @patch("routers.recruitment.get_user_permissions")
+    @patch("rbac_utils.get_user_permissions")
+    def test_get_categories_default_active_and_restricted_flags(self, mock_rbac_perms, mock_route_perms):
+        # Normal user with only view_recruitment can fetch active categories
+        mock_rbac_perms.return_value = {"view_recruitment"}
+        mock_route_perms.return_value = {"view_recruitment"}
+
+        def table_active_only(table_name):
+            if table_name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if table_name == "recruitment_categories":
+                qb = MagicMock()
+                qb.select.return_value = qb
+                qb.eq.side_effect = lambda col, val: qb
+                qb.order.return_value = qb
+                active_rows = [c for c in self.categories if c["is_active"]]
+                qb.execute.return_value = MagicMock(data=active_rows)
+                return qb
+            return MockQueryBuilder(select_data=[])
+
+        self.mock_db.table.side_effect = table_active_only
+        res = self.client.get("/api/recruitment/categories", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()), 1)
+        self.assertEqual(res.json()[0]["name"], "Sales Executive")
+
+        # Normal user requesting include_inactive or include_counts -> 403
+        self.assertEqual(
+            self.client.get("/api/recruitment/categories?include_inactive=true", headers=self.headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get("/api/recruitment/categories?include_counts=true", headers=self.headers).status_code,
+            403,
+        )
+
+        # Category manager can request include_inactive and include_counts
+        mock_rbac_perms.return_value = {"view_recruitment", "manage_recruitment_categories"}
+        mock_route_perms.return_value = {"view_recruitment", "manage_recruitment_categories"}
+
+        def table_with_counts(table_name):
+            if table_name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if table_name == "recruitment_categories":
+                return MockQueryBuilder(select_data=list(self.categories))
+            if table_name == "recruitment_leads":
+                return MockQueryBuilder(select_data=[{"lead_id": 1}], count=4)
+            return MockQueryBuilder(select_data=[])
+
+        self.mock_db.table.side_effect = table_with_counts
+        res_mgr = self.client.get(
+            "/api/recruitment/categories?include_inactive=true&include_counts=true",
+            headers=self.headers,
+        )
+        self.assertEqual(res_mgr.status_code, 200)
+        self.assertEqual(len(res_mgr.json()), 2)
+        self.assertEqual(res_mgr.json()[0]["candidate_count"], 4)
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_create_category_validation_and_duplicate_checks(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment_categories"}
+
+        # Empty / whitespace name -> 422
+        for bad in ["", "   ", "\t\n"]:
+            with self.subTest(name=bad):
+                res = self.client.post("/api/recruitment/categories", json={"name": bad}, headers=self.headers)
+                self.assertEqual(res.status_code, 422)
+
+        # Case-insensitive & whitespace duplicate -> 409
+        for dup in ["sales executive", "  SALES EXECUTIVE  ", "Telecaller"]:
+            with self.subTest(name=dup):
+                res = self.client.post("/api/recruitment/categories", json={"name": dup}, headers=self.headers)
+                self.assertEqual(res.status_code, 409)
+
+        # Valid trimmed creation -> 201
+        res_ok = self.client.post(
+            "/api/recruitment/categories",
+            json={"name": "  Quality Analyst  ", "description": "  Lab QC  "},
+            headers=self.headers,
+        )
+        self.assertEqual(res_ok.status_code, 201)
+        self.assertEqual(res_ok.json()["name"], "Quality Analyst")
+        self.assertEqual(res_ok.json()["description"], "Lab QC")
+
+        # Wildcard name '%' does NOT falsely match existing categories
+        res_pct = self.client.post("/api/recruitment/categories", json={"name": "%"}, headers=self.headers)
+        self.assertEqual(res_pct.status_code, 201)
+
+        # DB unique constraint violation (race condition) -> 409
+        err_qb = MockQueryBuilder(select_data=list(self.categories))
+        def fail_insert(*args, **kwargs):
+            raise self._make_http_error(409, "23505", "duplicate key value violates unique constraint")
+        err_qb.insert = fail_insert
+        self.mock_db.table.side_effect = lambda t: (
+            MockQueryBuilder(select_data=self.app_user_rows) if t == "app_users" else err_qb
+        )
+        res_race = self.client.post(
+            "/api/recruitment/categories",
+            json={"name": "Accounts"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_race.status_code, 409)
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_rename_category_atomic_rpc_and_errors(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment_categories"}
+
+        # Empty payload -> 422
+        self.assertEqual(
+            self.client.patch("/api/recruitment/categories/1", json={}, headers=self.headers).status_code,
+            422,
+        )
+        # Blank name -> 422
+        self.assertEqual(
+            self.client.patch("/api/recruitment/categories/1", json={"name": "   "}, headers=self.headers).status_code,
+            422,
+        )
+        # Duplicate different category (case-insensitive) -> 409
+        self.assertEqual(
+            self.client.patch("/api/recruitment/categories/1", json={"name": "  telecaller "}, headers=self.headers).status_code,
+            409,
+        )
+
+        # Valid rename calls atomic RPC rename_recruitment_category
+        self.mock_db.rpc.return_value = {
+            "category_id": 1,
+            "name": "Field Sales Executive",
+            "category_name": "Field Sales Executive",
+            "description": "Updated",
+            "is_active": True,
+            "updated_leads_count": 12,
+        }
+        res_ok = self.client.patch(
+            "/api/recruitment/categories/1",
+            json={"name": "  Field Sales Executive  ", "description": "  Updated  "},
+            headers=self.headers,
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertEqual(res_ok.json()["category_id"], 1)
+        self.assertEqual(res_ok.json()["name"], "Field Sales Executive")
+        self.assertEqual(res_ok.json()["updated_leads_count"], 12)
+        self.mock_db.rpc.assert_called_with(
+            "rename_recruitment_category",
+            {
+                "p_category_id": 1,
+                "p_new_name": "Field Sales Executive",
+                "p_description": "Updated",
+                "p_update_description": True,
+            },
+        )
+
+        # Recasing same category name excludes self and invokes RPC
+        res_recase = self.client.patch(
+            "/api/recruitment/categories/1",
+            json={"name": "SALES EXECUTIVE"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_recase.status_code, 200)
+
+        # RPC errors: not found (P0002 -> 404), duplicate (23505 -> 409), missing RPC (PGRST202 -> 503)
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "P0002", "not found")
+        self.assertEqual(
+            self.client.patch("/api/recruitment/categories/999", json={"name": "UniqueName"}, headers=self.headers).status_code,
+            404,
+        )
+        self.mock_db.rpc.side_effect = self._make_http_error(409, "23505", "duplicate")
+        self.assertEqual(
+            self.client.patch("/api/recruitment/categories/1", json={"name": "UniqueName2"}, headers=self.headers).status_code,
+            409,
+        )
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "PGRST202", "function not found")
+        self.assertEqual(
+            self.client.patch("/api/recruitment/categories/1", json={"name": "UniqueName3"}, headers=self.headers).status_code,
+            503,
+        )
+
+        # Description-only update succeeds without RPC
+        self.mock_db.rpc.reset_mock()
+        self.mock_db.rpc.side_effect = None
+        res_desc = self.client.patch(
+            "/api/recruitment/categories/1",
+            json={"description": "New description"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_desc.status_code, 200)
+        self.mock_db.rpc.assert_not_called()
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_delete_category_atomic_safety(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment_categories"}
+
+        # Safe deletion when 0 candidates assigned -> 200
+        self.mock_db.rpc.return_value = {
+            "deleted": True,
+            "category_id": 2,
+            "name": "Telecaller",
+        }
+        res_ok = self.client.delete("/api/recruitment/categories/2", headers=self.headers)
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertTrue(res_ok.json()["deleted"])
+        self.mock_db.rpc.assert_called_with("delete_recruitment_category", {"p_category_id": 2})
+
+        # Blocked when candidates are assigned (23503 -> 409)
+        self.mock_db.rpc.side_effect = self._make_http_error(
+            409,
+            "23503",
+            'Cannot delete category "Sales Executive" because 3 candidate(s) are assigned to it. Reassign those candidates to another category first.',
+        )
+        res_blocked = self.client.delete("/api/recruitment/categories/1", headers=self.headers)
+        self.assertEqual(res_blocked.status_code, 409)
+        self.assertIn("Reassign those candidates", res_blocked.json()["detail"])
+
+        # Missing category (P0002 -> 404)
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "P0002", "not found")
+        self.assertEqual(
+            self.client.delete("/api/recruitment/categories/999", headers=self.headers).status_code,
+            404,
+        )
+
+        # Missing RPC (migration not yet applied, PGRST202 -> 503)
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "PGRST202", "function not found")
+        self.assertEqual(
+            self.client.delete("/api/recruitment/categories/2", headers=self.headers).status_code,
+            503,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

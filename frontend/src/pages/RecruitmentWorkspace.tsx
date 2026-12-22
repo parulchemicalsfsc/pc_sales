@@ -54,6 +54,7 @@ import {
   PauseCircle as HoldIcon,
   Link as LinkIcon,
   Edit as EditIcon,
+  Category as CategoryIcon,
 } from "@mui/icons-material";
 import { useAuth } from "../contexts/AuthContext";
 import { PERMISSIONS } from "../config/permissions";
@@ -61,6 +62,9 @@ import PermissionGate from "../components/PermissionGate";
 import { TableSkeleton } from "../components/Skeletons";
 import { useTranslation } from "../hooks/useTranslation";
 import CandidateFormDialog from "../components/CandidateFormDialog";
+import ManageCategoriesDialog, {
+  CategoryChangeEvent,
+} from "../components/ManageCategoriesDialog";
 import {
   recruitmentService,
   RecruitmentLead,
@@ -102,7 +106,11 @@ export default function RecruitmentWorkspace() {
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
   const { t } = useTranslation();
-  const { hasPermission, loading: authLoading } = useAuth();
+  const { permissions, permissionsLoaded, loading: authLoading } = useAuth();
+
+  // Strictly permission-based check (avoids role-name shortcuts or localStorage fallback)
+  const canManageCategories =
+    permissionsLoaded && permissions.has(PERMISSIONS.MANAGE_RECRUITMENT_CATEGORIES);
 
   // ── State: Data & Pagination ───────────────────────────────────────────────
   const [leads, setLeads] = useState<RecruitmentLead[]>([]);
@@ -156,6 +164,9 @@ export default function RecruitmentWorkspace() {
   // ── State: Multi-Step Candidate Form Dialog (Phase 4.2) ───────────────────
   const [candidateFormOpen, setCandidateFormOpen] = useState<boolean>(false);
   const [editingCandidate, setEditingCandidate] = useState<RecruitmentLead | null>(null);
+
+  // ── State: Category Management Dialog ──────────────────────────────────────
+  const [manageCategoriesOpen, setManageCategoriesOpen] = useState<boolean>(false);
 
   // ── State: Feedback Snackbars ──────────────────────────────────────────────
   const [snackbar, setSnackbar] = useState<{
@@ -316,6 +327,34 @@ export default function RecruitmentWorkspace() {
       loadActivities(savedLead.lead_id);
     }
   };
+
+  const handleCategoriesChanged = useCallback(
+    (event: CategoryChangeEvent) => {
+      loadCategories();
+      if (event.action === "rename") {
+        // Backend atomically updates linked candidate category_name; refresh list to reflect it
+        fetchLeads();
+        setSelectedLead((prev) =>
+          prev && prev.category_id === event.categoryId
+            ? { ...prev, category_name: event.categoryName }
+            : prev
+        );
+      } else if (event.action === "delete") {
+        if (categoryFilter && Number(categoryFilter) === event.categoryId) {
+          setCategoryFilter("");
+          setPaginationModel((p) => ({ ...p, page: 0 }));
+        }
+      }
+    },
+    [loadCategories, fetchLeads, categoryFilter]
+  );
+
+  const handleCategoryNotify = useCallback(
+    (message: string, severity: "success" | "error" | "info") => {
+      setSnackbar({ open: true, message, severity });
+    },
+    []
+  );
 
   const handleClearFilters = () => {
     setSearchTerm("");
@@ -553,6 +592,24 @@ export default function RecruitmentWorkspace() {
               <RefreshIcon sx={{ animation: loading ? "spin 1s linear infinite" : undefined }} />
             </IconButton>
           </Tooltip>
+
+          {/* Manage Categories Action - Strictly gated by manage_recruitment_categories */}
+          {canManageCategories && (
+            <Button
+              variant="outlined"
+              color="primary"
+              startIcon={<CategoryIcon />}
+              onClick={() => setManageCategoriesOpen(true)}
+              sx={{
+                textTransform: "none",
+                fontWeight: 600,
+                borderRadius: 2,
+                px: 2,
+              }}
+            >
+              {t("recruitment.manageCategories", "Manage Categories")}
+            </Button>
+          )}
 
           {/* Create Candidate Action - Restricted to manage_recruitment */}
           <PermissionGate permission={PERMISSIONS.MANAGE_RECRUITMENT}>
@@ -1313,6 +1370,16 @@ export default function RecruitmentWorkspace() {
         categoriesError={categoriesError}
         initialData={editingCandidate}
       />
+
+      {/* ── Recruitment Category Management Dialog ──────────────────────────── */}
+      {canManageCategories && (
+        <ManageCategoriesDialog
+          open={manageCategoriesOpen}
+          onClose={() => setManageCategoriesOpen(false)}
+          onCategoriesChanged={handleCategoriesChanged}
+          onNotify={handleCategoryNotify}
+        />
+      )}
 
       {/* ── Notification Feedback Snackbar ───────────────────────────────────── */}
       <Snackbar
