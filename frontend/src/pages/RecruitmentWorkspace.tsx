@@ -58,7 +58,7 @@ import {
   PauseCircle as HoldIcon,
   Link as LinkIcon,
   Edit as EditIcon,
-  Category as CategoryIcon,
+  Settings as SettingsIcon,
   DeleteOutline as DeleteIcon,
   WarningAmber as WarningIcon,
 } from "@mui/icons-material";
@@ -68,13 +68,15 @@ import PermissionGate from "../components/PermissionGate";
 import { TableSkeleton } from "../components/Skeletons";
 import { useTranslation } from "../hooks/useTranslation";
 import CandidateFormDialog from "../components/CandidateFormDialog";
-import ManageCategoriesDialog, {
+import RecruitmentSettingsDialog, {
   CategoryChangeEvent,
-} from "../components/ManageCategoriesDialog";
+  QualificationChangeEvent,
+} from "../components/RecruitmentSettingsDialog";
 import {
   recruitmentService,
   RecruitmentLead,
   RecruitmentCategory,
+  RecruitmentQualification,
   RecruitmentActivity,
   RecruitmentStatus,
   ALLOWED_RECRUITMENT_STATUSES,
@@ -117,6 +119,10 @@ export default function RecruitmentWorkspace() {
   // Strictly permission-based check (avoids role-name shortcuts or localStorage fallback)
   const canManageCategories =
     permissionsLoaded && permissions.has(PERMISSIONS.MANAGE_RECRUITMENT_CATEGORIES);
+  const canManageQualifications =
+    permissionsLoaded &&
+    permissions.has(PERMISSIONS.MANAGE_RECRUITMENT_QUALIFICATIONS);
+  const canOpenSettings = canManageCategories || canManageQualifications;
   const canManageRecruitment =
     permissionsLoaded && permissions.has(PERMISSIONS.MANAGE_RECRUITMENT);
 
@@ -128,6 +134,9 @@ export default function RecruitmentWorkspace() {
   const [categories, setCategories] = useState<RecruitmentCategory[]>([]);
   const [categoriesLoading, setCategoriesLoading] = useState<boolean>(true);
   const [categoriesError, setCategoriesError] = useState<string | null>(null);
+  const [qualifications, setQualifications] = useState<RecruitmentQualification[]>([]);
+  const [qualificationsLoading, setQualificationsLoading] = useState<boolean>(true);
+  const [qualificationsError, setQualificationsError] = useState<string | null>(null);
 
   const [paginationModel, setPaginationModel] = useState<GridPaginationModel>({
     page: 0,
@@ -173,8 +182,8 @@ export default function RecruitmentWorkspace() {
   const [candidateFormOpen, setCandidateFormOpen] = useState<boolean>(false);
   const [editingCandidate, setEditingCandidate] = useState<RecruitmentLead | null>(null);
 
-  // ── State: Category Management Dialog ──────────────────────────────────────
-  const [manageCategoriesOpen, setManageCategoriesOpen] = useState<boolean>(false);
+  // ── State: Recruitment Settings Dialog ────────────────────────────────────
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
 
   // ── State: Permanent Candidate Deletion Dialog ─────────────────────────────
   const [deleteTarget, setDeleteTarget] = useState<RecruitmentLead | null>(null);
@@ -220,6 +229,35 @@ export default function RecruitmentWorkspace() {
   useEffect(() => {
     loadCategories();
   }, [loadCategories]);
+
+  // ── Load Active Qualifications ─────────────────────────────────────────────
+  const loadQualifications = useCallback(async () => {
+    if (authLoading) return;
+    setQualificationsLoading(true);
+    setQualificationsError(null);
+    try {
+      const data = await recruitmentService.getQualifications();
+      if (isMountedRef.current) {
+        setQualifications(data || []);
+        setQualificationsError(null);
+      }
+    } catch (err: any) {
+      console.error("Failed to load recruitment qualifications:", err);
+      if (isMountedRef.current) {
+        setQualificationsError(
+          err?.response?.data?.detail || "Failed to load qualification options."
+        );
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setQualificationsLoading(false);
+      }
+    }
+  }, [authLoading]);
+
+  useEffect(() => {
+    loadQualifications();
+  }, [loadQualifications]);
 
   // ── Load Leads ─────────────────────────────────────────────────────────────
   const fetchLeads = useCallback(async () => {
@@ -360,6 +398,23 @@ export default function RecruitmentWorkspace() {
       }
     },
     [loadCategories, fetchLeads, categoryFilter]
+  );
+
+  const handleQualificationsChanged = useCallback(
+    (event: QualificationChangeEvent) => {
+      loadQualifications();
+      if (event.action === "rename") {
+        fetchLeads();
+        setSelectedLead((prev) => {
+          if (!prev || !prev.highest_qualification || !event.oldName) return prev;
+          return prev.highest_qualification.trim().toLowerCase() ===
+            event.oldName.trim().toLowerCase()
+            ? { ...prev, highest_qualification: event.qualificationName }
+            : prev;
+        });
+      }
+    },
+    [loadQualifications, fetchLeads]
   );
 
   const handleCategoryNotify = useCallback(
@@ -685,22 +740,24 @@ export default function RecruitmentWorkspace() {
             </IconButton>
           </Tooltip>
 
-          {/* Manage Categories Action - Strictly gated by manage_recruitment_categories */}
-          {canManageCategories && (
-            <Button
-              variant="outlined"
-              color="primary"
-              startIcon={<CategoryIcon />}
-              onClick={() => setManageCategoriesOpen(true)}
-              sx={{
-                textTransform: "none",
-                fontWeight: 600,
-                borderRadius: 2,
-                px: 2,
-              }}
-            >
-              {t("recruitment.manageCategories", "Manage Categories")}
-            </Button>
+          {/* Recruitment Settings Action - Strictly gated by settings permissions */}
+          {canOpenSettings && (
+            <Tooltip title="Manage configurable options used in the Recruitment module.">
+              <Button
+                variant="outlined"
+                color="primary"
+                startIcon={<SettingsIcon />}
+                onClick={() => setSettingsOpen(true)}
+                sx={{
+                  textTransform: "none",
+                  fontWeight: 600,
+                  borderRadius: 2,
+                  px: 2,
+                }}
+              >
+                {t("recruitment.settings", "Recruitment Settings")}
+              </Button>
+            </Tooltip>
           )}
 
           {/* Create Candidate Action - Restricted to manage_recruitment */}
@@ -1472,15 +1529,19 @@ export default function RecruitmentWorkspace() {
         categories={categories}
         categoriesLoading={categoriesLoading}
         categoriesError={categoriesError}
+        qualifications={qualifications}
+        qualificationsLoading={qualificationsLoading}
+        qualificationsError={qualificationsError}
         initialData={editingCandidate}
       />
 
-      {/* ── Recruitment Category Management Dialog ──────────────────────────── */}
-      {canManageCategories && (
-        <ManageCategoriesDialog
-          open={manageCategoriesOpen}
-          onClose={() => setManageCategoriesOpen(false)}
+      {/* ── Recruitment Settings Dialog (Categories + Highest Qualification) ── */}
+      {canOpenSettings && (
+        <RecruitmentSettingsDialog
+          open={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
           onCategoriesChanged={handleCategoriesChanged}
+          onQualificationsChanged={handleQualificationsChanged}
           onNotify={handleCategoryNotify}
         />
       )}

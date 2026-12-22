@@ -83,6 +83,34 @@ export interface DeleteRecruitmentCategoryResponse {
   message: string;
 }
 
+export interface RecruitmentQualification {
+  qualification_id: number;
+  name: string;
+  description?: string | null;
+  is_active: boolean;
+  candidate_count?: number;
+  updated_leads_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CreateRecruitmentQualificationPayload {
+  name: string;
+  description?: string | null;
+}
+
+export interface UpdateRecruitmentQualificationPayload {
+  name?: string;
+  description?: string | null;
+}
+
+export interface DeleteRecruitmentQualificationResponse {
+  deleted: boolean;
+  qualification_id: number;
+  name: string;
+  message: string;
+}
+
 export interface RecruitmentLead {
   lead_id: number;
   lead_code: string;
@@ -216,6 +244,20 @@ const normalizeCategory = (cat: any): RecruitmentCategory => ({
       : undefined,
 });
 
+const normalizeQualification = (q: any): RecruitmentQualification => ({
+  ...q,
+  qualification_id: q.qualification_id,
+  name: q.name || "",
+  description: q.description ?? null,
+  is_active: q.is_active ?? true,
+  candidate_count:
+    typeof q.candidate_count === "number" ? q.candidate_count : undefined,
+  updated_leads_count:
+    typeof q.updated_leads_count === "number"
+      ? q.updated_leads_count
+      : undefined,
+});
+
 export const recruitmentService = {
   /**
    * Fetch recruitment categories.
@@ -271,6 +313,68 @@ export const recruitmentService = {
   ): Promise<DeleteRecruitmentCategoryResponse> => {
     const res = await apiClient.delete<DeleteRecruitmentCategoryResponse>(
       `/api/recruitment/categories/${categoryId}`
+    );
+    return res.data;
+  },
+
+  /**
+   * Fetch recruitment highest qualification options.
+   * Default call fetches active options (view_recruitment).
+   * Setting includeInactive or includeCounts requires manage_recruitment_qualifications.
+   */
+  getQualifications: async (
+    includeInactive = false,
+    includeCounts = false
+  ): Promise<RecruitmentQualification[]> => {
+    const params: Record<string, boolean> = {};
+    if (includeInactive) params.include_inactive = true;
+    if (includeCounts) params.include_counts = true;
+
+    const res = await apiClient.get<any[]>("/api/recruitment/qualifications", {
+      params,
+    });
+    return (res.data || []).map(normalizeQualification);
+  },
+
+  /**
+   * Create a new highest qualification option
+   * (manage_recruitment_qualifications required).
+   */
+  createQualification: async (
+    payload: CreateRecruitmentQualificationPayload
+  ): Promise<RecruitmentQualification> => {
+    const res = await apiClient.post<any>(
+      "/api/recruitment/qualifications",
+      payload
+    );
+    return normalizeQualification(res.data);
+  },
+
+  /**
+   * Rename a highest qualification option and/or update its description
+   * (manage_recruitment_qualifications required). Backend atomically syncs
+   * candidate highest_qualification values on rename.
+   */
+  updateQualification: async (
+    qualificationId: number,
+    payload: UpdateRecruitmentQualificationPayload
+  ): Promise<RecruitmentQualification> => {
+    const res = await apiClient.patch<any>(
+      `/api/recruitment/qualifications/${qualificationId}`,
+      payload
+    );
+    return normalizeQualification(res.data);
+  },
+
+  /**
+   * Delete a highest qualification option only when unused by candidates
+   * (manage_recruitment_qualifications required).
+   */
+  deleteQualification: async (
+    qualificationId: number
+  ): Promise<DeleteRecruitmentQualificationResponse> => {
+    const res = await apiClient.delete<DeleteRecruitmentQualificationResponse>(
+      `/api/recruitment/qualifications/${qualificationId}`
     );
     return res.data;
   },

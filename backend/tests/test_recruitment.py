@@ -2020,6 +2020,269 @@ class TestRecruitmentLeadPermanentDelete(unittest.TestCase):
         )
 
 
+class TestRecruitmentQualificationManagement(unittest.TestCase):
+    """Test recruitment qualification CRUD, permissions, duplicates, rename/delete RPCs."""
+
+    JWT_SECRET = "test-qualif-jwt-secret-key-at-least-32-chars"
+
+    def setUp(self):
+        clear_token_cache()
+        clear_user_permission_cache()
+        self.env_patcher = patch.dict(os.environ, {"SUPABASE_JWT_SECRET": self.JWT_SECRET})
+        self.env_patcher.start()
+
+        self.app = FastAPI()
+        self.app.include_router(router, prefix="/api/recruitment")
+        self.mock_db = MagicMock()
+        self.qualifications = [
+            {
+                "qualification_id": 1,
+                "name": "B.Sc Chemistry",
+                "description": "Chemistry degree",
+                "is_active": True,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+            {
+                "qualification_id": 2,
+                "name": "BBA",
+                "description": None,
+                "is_active": False,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+        ]
+        self.app_user_rows = [{"email": "hr@parulchem.com", "role": "hr_&_administration", "is_active": True}]
+
+        def table_router(table_name):
+            if table_name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if table_name == "recruitment_qualifications":
+                return MockQueryBuilder(select_data=list(self.qualifications))
+            if table_name == "recruitment_leads":
+                qb = MockQueryBuilder(select_data=[
+                    {"highest_qualification": "b.sc chemistry"},
+                    {"highest_qualification": " B.Sc Chemistry "},
+                    {"highest_qualification": "BBA"},
+                ])
+                qb.execute_all = qb.execute
+                return qb
+            return MockQueryBuilder(select_data=[])
+
+        self.mock_db.table.side_effect = table_router
+        self.app.dependency_overrides[get_db] = lambda: self.mock_db
+        self.client = TestClient(self.app)
+        self.headers = {"Authorization": f"Bearer {self._make_token('hr@parulchem.com')}"}
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        clear_token_cache()
+        clear_user_permission_cache()
+
+    def _make_token(self, email: str) -> str:
+        now = int(time.time())
+        return jwt.encode(
+            {"sub": f"uid-{email}", "email": email, "aud": "authenticated", "exp": now + 3600},
+            self.JWT_SECRET,
+            algorithm="HS256",
+        )
+
+    @staticmethod
+    def _make_http_error(status_code: int, code: str, message: str):
+        import requests
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.json.return_value = {"code": code, "message": message}
+        resp.text = message
+        return requests.HTTPError(message, response=resp)
+
+    def test_qualification_permission_requires_bearer_token(self):
+        from rbac_utils import RECRUITMENT_PERMISSIONS
+        self.assertIn("manage_recruitment_qualifications", RECRUITMENT_PERMISSIONS)
+        spoof = {"x-user-email": "admin@parulchem.com"}
+        self.assertEqual(self.client.get("/api/recruitment/qualifications", headers=spoof).status_code, 401)
+        self.assertEqual(self.client.post("/api/recruitment/qualifications", json={"name": "PhD"}, headers=spoof).status_code, 401)
+        self.assertEqual(self.client.patch("/api/recruitment/qualifications/1", json={"name": "PhD"}, headers=spoof).status_code, 401)
+        self.assertEqual(self.client.delete("/api/recruitment/qualifications/1", headers=spoof).status_code, 401)
+
+    @patch("routers.recruitment.get_user_permissions")
+    @patch("rbac_utils.get_user_permissions")
+    def test_get_qualifications_permissions_and_counts(self, mock_rbac_perms, mock_route_perms):
+        # Normal user with view_recruitment only gets active list; restricted flags return 403
+        mock_rbac_perms.return_value = {"view_recruitment", "manage_recruitment_categories"}
+        mock_route_perms.return_value = {"view_recruitment", "manage_recruitment_categories"}
+        def active_only(table_name):
+            if table_name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if table_name == "recruitment_qualifications":
+                return MockQueryBuilder(select_data=[q for q in self.qualifications if q["is_active"]])
+            return MockQueryBuilder()
+        self.mock_db.table.side_effect = active_only
+        res = self.client.get("/api/recruitment/qualifications", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()), 1)
+        self.assertEqual(
+            self.client.get("/api/recruitment/qualifications?include_inactive=true", headers=self.headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get("/api/recruitment/qualifications?include_counts=true", headers=self.headers).status_code,
+            403,
+        )
+
+        # User with view_recruitment + manage_recruitment_qualifications gets counts (case-insensitive trimmed)
+        mock_rbac_perms.return_value = {"view_recruitment", "manage_recruitment_qualifications"}
+        mock_route_perms.return_value = {"view_recruitment", "manage_recruitment_qualifications"}
+        def full_router(table_name):
+            if table_name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if table_name == "recruitment_qualifications":
+                return MockQueryBuilder(select_data=list(self.qualifications))
+            if table_name == "recruitment_leads":
+                qb = MockQueryBuilder(select_data=[
+                    {"highest_qualification": "b.sc chemistry"},
+                    {"highest_qualification": " B.Sc Chemistry "},
+                    {"highest_qualification": "BBA"},
+                ])
+                qb.execute_all = qb.execute
+                return qb
+            return MockQueryBuilder()
+        self.mock_db.table.side_effect = full_router
+        res_mgr = self.client.get(
+            "/api/recruitment/qualifications?include_inactive=true&include_counts=true",
+            headers=self.headers,
+        )
+        self.assertEqual(res_mgr.status_code, 200)
+        counts = {item["name"]: item["candidate_count"] for item in res_mgr.json()}
+        self.assertEqual(counts["B.Sc Chemistry"], 2)
+        self.assertEqual(counts["BBA"], 1)
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_developer_without_view_recruitment_strictly_enforced(self, mock_perms):
+        dev_email = "dev@parulchem.com"
+        self.app_user_rows = [{"email": dev_email, "role": "developer", "is_active": True}]
+        mock_perms.return_value = {"manage_recruitment_qualifications"}
+        dev_headers = {"Authorization": f"Bearer {self._make_token(dev_email)}"}
+
+        # GET /qualifications requires view_recruitment -> 403 (no role bypass)
+        self.assertEqual(self.client.get("/api/recruitment/qualifications", headers=dev_headers).status_code, 403)
+        # POST /qualifications requires manage_recruitment_qualifications -> 201
+        res_post = self.client.post("/api/recruitment/qualifications", json={"name": "M.Com"}, headers=dev_headers)
+        self.assertEqual(res_post.status_code, 201)
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_create_qualification_validation_and_duplicates(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment_qualifications"}
+        for bad in ["", "   ", "\n\t"]:
+            self.assertEqual(
+                self.client.post("/api/recruitment/qualifications", json={"name": bad}, headers=self.headers).status_code,
+                422,
+            )
+        for dup in ["b.sc chemistry", "  B.SC CHEMISTRY ", "bba"]:
+            self.assertEqual(
+                self.client.post("/api/recruitment/qualifications", json={"name": dup}, headers=self.headers).status_code,
+                409,
+            )
+        res_ok = self.client.post(
+            "/api/recruitment/qualifications",
+            json={"name": "  PhD Chemistry  ", "description": "  Doctorate  "},
+            headers=self.headers,
+        )
+        self.assertEqual(res_ok.status_code, 201)
+        self.assertEqual(res_ok.json()["name"], "PhD Chemistry")
+        self.assertEqual(res_ok.json()["description"], "Doctorate")
+
+        # Literal '%' wildcard does not falsely match existing rows
+        self.assertEqual(
+            self.client.post("/api/recruitment/qualifications", json={"name": "%"}, headers=self.headers).status_code,
+            201,
+        )
+
+        # DB race 23505 -> 409
+        err_qb = MockQueryBuilder(select_data=list(self.qualifications))
+        def fail_insert(*args, **kwargs):
+            raise self._make_http_error(409, "23505", "duplicate")
+        err_qb.insert = fail_insert
+        self.mock_db.table.side_effect = lambda t: (
+            MockQueryBuilder(select_data=self.app_user_rows) if t == "app_users" else err_qb
+        )
+        self.assertEqual(
+            self.client.post("/api/recruitment/qualifications", json={"name": "Diploma IT"}, headers=self.headers).status_code,
+            409,
+        )
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_rename_and_update_qualification_rpc(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment_qualifications"}
+        self.assertEqual(self.client.patch("/api/recruitment/qualifications/1", json={}, headers=self.headers).status_code, 422)
+        self.assertEqual(self.client.patch("/api/recruitment/qualifications/1", json={"name": "   "}, headers=self.headers).status_code, 422)
+        self.assertEqual(self.client.patch("/api/recruitment/qualifications/1", json={"name": None}, headers=self.headers).status_code, 422)
+        self.assertEqual(self.client.patch("/api/recruitment/qualifications/1", json={"name": " bba "}, headers=self.headers).status_code, 409)
+
+        self.mock_db.rpc.return_value = {
+            "qualification_id": 1,
+            "name": "B.Sc (Chemistry)",
+            "description": "Updated",
+            "is_active": True,
+            "updated_leads_count": 2,
+        }
+        res_ok = self.client.patch(
+            "/api/recruitment/qualifications/1",
+            json={"name": "  B.Sc (Chemistry)  ", "description": "  Updated  "},
+            headers=self.headers,
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertEqual(res_ok.json()["updated_leads_count"], 2)
+        self.mock_db.rpc.assert_called_with(
+            "rename_recruitment_qualification",
+            {
+                "p_qualification_id": 1,
+                "p_new_name": "B.Sc (Chemistry)",
+                "p_description": "Updated",
+                "p_update_description": True,
+            },
+        )
+
+        # Error mappings
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "P0002", "not found")
+        self.assertEqual(self.client.patch("/api/recruitment/qualifications/999", json={"name": "NewQual"}, headers=self.headers).status_code, 404)
+        self.mock_db.rpc.side_effect = self._make_http_error(409, "23505", "dup")
+        self.assertEqual(self.client.patch("/api/recruitment/qualifications/1", json={"name": "NewQual2"}, headers=self.headers).status_code, 409)
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "PGRST202", "missing rpc")
+        self.assertEqual(self.client.patch("/api/recruitment/qualifications/1", json={"name": "NewQual3"}, headers=self.headers).status_code, 503)
+
+        # Description-only update skips RPC
+        self.mock_db.rpc.reset_mock()
+        self.mock_db.rpc.side_effect = None
+        res_desc = self.client.patch("/api/recruitment/qualifications/1", json={"description": "Only desc"}, headers=self.headers)
+        self.assertEqual(res_desc.status_code, 200)
+        self.mock_db.rpc.assert_not_called()
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_delete_qualification_rpc_and_conflict(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment_qualifications"}
+        self.mock_db.rpc.return_value = {"deleted": True, "qualification_id": 2, "name": "BBA"}
+        res_ok = self.client.delete("/api/recruitment/qualifications/2", headers=self.headers)
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertTrue(res_ok.json()["deleted"])
+        self.mock_db.rpc.assert_called_with("delete_recruitment_qualification", {"p_qualification_id": 2})
+
+        self.mock_db.rpc.side_effect = self._make_http_error(
+            409,
+            "23503",
+            'Cannot delete qualification "B.Sc Chemistry" because 2 candidate(s) use it. Update those candidates to another qualification first.',
+        )
+        res_409 = self.client.delete("/api/recruitment/qualifications/1", headers=self.headers)
+        self.assertEqual(res_409.status_code, 409)
+        self.assertIn("Update those candidates", res_409.json()["detail"])
+
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "P0002", "not found")
+        self.assertEqual(self.client.delete("/api/recruitment/qualifications/999", headers=self.headers).status_code, 404)
+
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "PGRST202", "missing rpc")
+        self.assertEqual(self.client.delete("/api/recruitment/qualifications/2", headers=self.headers).status_code, 503)
+
+
 if __name__ == "__main__":
     unittest.main()
 

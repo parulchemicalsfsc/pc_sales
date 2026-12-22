@@ -18,6 +18,9 @@ from models import (
     RecruitmentCategory,
     RecruitmentCategoryCreate,
     RecruitmentCategoryUpdate,
+    RecruitmentQualification,
+    RecruitmentQualificationCreate,
+    RecruitmentQualificationUpdate,
     RecruitmentLeadCreate,
     RecruitmentLeadUpdate,
     RecruitmentActivityCreate,
@@ -226,6 +229,45 @@ def find_duplicate_category(
     for row in (res.data or []):
         row_id = row.get("category_id")
         if exclude_category_id is not None and row_id == exclude_category_id:
+            continue
+        existing_name = (row.get("name") or "").strip().lower()
+        if existing_name == normalized_target:
+            return row
+    return None
+
+
+def validate_qualification_name(name: Optional[str]) -> str:
+    """Trim recruitment qualification name and reject empty or whitespace-only values."""
+    if name is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Qualification name is required",
+        )
+    cleaned = name.strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Qualification name cannot be empty or whitespace only",
+        )
+    return cleaned
+
+
+def find_duplicate_qualification(
+    db: SupabaseClient,
+    name: str,
+    exclude_qualification_id: Optional[int] = None,
+) -> Optional[dict]:
+    """
+    Case-insensitive, whitespace-trimmed duplicate check for recruitment qualifications.
+    Performed in Python instead of PostgREST ilike so wildcard characters ('%', '_')
+    in user input are matched literally. The DB unique index on LOWER(TRIM(name))
+    enforces concurrency safety.
+    """
+    normalized_target = name.strip().lower()
+    res = db.table("recruitment_qualifications").select("qualification_id, name").execute()
+    for row in (res.data or []):
+        row_id = row.get("qualification_id")
+        if exclude_qualification_id is not None and row_id == exclude_qualification_id:
             continue
         existing_name = (row.get("name") or "").strip().lower()
         if existing_name == normalized_target:
@@ -664,6 +706,374 @@ def delete_recruitment_category(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Database error deleting recruitment category: {str(e)}",
+        )
+
+
+# ─── Qualification Management Endpoints ───────────────────────────────────────
+
+@router.get("/qualifications")
+def get_recruitment_qualifications(
+    include_inactive: bool = Query(
+        False,
+        description="Include inactive qualifications (requires manage_recruitment_qualifications permission)",
+    ),
+    include_counts: bool = Query(
+        False,
+        description="Include assigned candidate counts per qualification (requires manage_recruitment_qualifications permission)",
+    ),
+    current_user: str = Depends(verify_permission("view_recruitment")),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    List recruitment highest qualification options.
+    Default behavior returns active qualifications ordered by name for users with
+    'view_recruitment'. Requesting inactive options or candidate counts requires
+    'manage_recruitment_qualifications'.
+    """
+    if include_inactive or include_counts:
+        perms = get_user_permissions(current_user, db)
+        if "manage_recruitment_qualifications" not in perms:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied. Missing permission: 'manage_recruitment_qualifications'.",
+            )
+
+    try:
+        query = db.table("recruitment_qualifications").select("*")
+        if not include_inactive:
+            query = query.eq("is_active", True)
+        res = query.order("name").execute()
+        qualifications = [dict(q) for q in (res.data or [])]
+
+        if include_counts:
+            leads_res = (
+                db.table("recruitment_leads")
+                .select("highest_qualification")
+                .not_null("highest_qualification")
+                .execute_all()
+            )
+            counts: dict[str, int] = {}
+            for row in (leads_res.data or []):
+                raw = row.get("highest_qualification")
+                if raw is None:
+                    continue
+                norm = raw.strip().lower()
+                if norm:
+                    counts[norm] = counts.get(norm, 0) + 1
+
+            for item in qualifications:
+                norm_name = (item.get("name") or "").strip().lower()
+                item["candidate_count"] = counts.get(norm_name, 0)
+
+        return qualifications
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error fetching recruitment qualifications: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error fetching recruitment qualifications: {str(e)}",
+        )
+
+
+@router.post("/qualifications", status_code=status.HTTP_201_CREATED)
+def create_recruitment_qualification(
+    payload: RecruitmentQualificationCreate,
+    current_user: str = Depends(verify_permission("manage_recruitment_qualifications")),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    Create a new recruitment highest qualification option.
+    Requires 'manage_recruitment_qualifications' permission and a valid Bearer JWT.
+    """
+    clean_name = validate_qualification_name(payload.name)
+    clean_description = payload.description.strip() if payload.description else None
+    if clean_description == "":
+        clean_description = None
+
+    try:
+        duplicate = find_duplicate_qualification(db, clean_name)
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error checking duplicate qualification '{clean_name}': {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error validating recruitment qualification uniqueness",
+        )
+
+    if duplicate:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A recruitment qualification named '{duplicate.get('name')}' already exists.",
+        )
+
+    try:
+        res = db.table("recruitment_qualifications").insert({
+            "name": clean_name,
+            "description": clean_description,
+            "is_active": True,
+        }).execute()
+        if not res.data:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to create recruitment qualification",
+            )
+        logger.info(f"[RECRUITMENT] Qualification '{clean_name}' created by {current_user}")
+        return dict(res.data[0])
+    except HTTPException:
+        raise
+    except requests.HTTPError as http_err:
+        http_status, code, message = _extract_postgrest_error(http_err)
+        if code == "23505" or http_status == 409:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A recruitment qualification named '{clean_name}' already exists.",
+            )
+        if code == "22023" or code == "23514":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=message or "Invalid recruitment qualification data.",
+            )
+        logger.error(f"[RECRUITMENT] HTTP error creating qualification '{clean_name}': {message}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error creating recruitment qualification: {message}",
+        )
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error creating recruitment qualification '{clean_name}': {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error creating recruitment qualification: {str(e)}",
+        )
+
+
+@router.patch("/qualifications/{qualification_id}")
+def update_recruitment_qualification(
+    qualification_id: int,
+    payload: RecruitmentQualificationUpdate,
+    current_user: str = Depends(verify_permission("manage_recruitment_qualifications")),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    Rename a recruitment highest qualification option and/or update its description.
+    Requires 'manage_recruitment_qualifications' permission and a valid Bearer JWT.
+
+    When 'name' is provided, delegates to the PostgreSQL RPC
+    'rename_recruitment_qualification' so updating the master record and
+    synchronizing recruitment_leads.highest_qualification happen atomically.
+    """
+    update_fields = payload.model_dump(exclude_unset=True)
+    if not update_fields:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="At least one field ('name' or 'description') must be provided.",
+        )
+
+    has_name = "name" in update_fields
+    has_description = "description" in update_fields
+
+    clean_description = None
+    if has_description:
+        raw_desc = update_fields["description"]
+        if raw_desc is not None:
+            stripped = raw_desc.strip()
+            clean_description = stripped if stripped else None
+
+    if has_name:
+        clean_name = validate_qualification_name(update_fields["name"])
+
+        try:
+            duplicate = find_duplicate_qualification(
+                db, clean_name, exclude_qualification_id=qualification_id
+            )
+        except Exception as e:
+            logger.error(f"[RECRUITMENT] Error checking duplicate qualification '{clean_name}': {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database error validating recruitment qualification uniqueness",
+            )
+
+        if duplicate:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A recruitment qualification named '{duplicate.get('name')}' already exists.",
+            )
+
+        try:
+            rpc_res = db.rpc(
+                "rename_recruitment_qualification",
+                {
+                    "p_qualification_id": qualification_id,
+                    "p_new_name": clean_name,
+                    "p_description": clean_description,
+                    "p_update_description": has_description,
+                },
+            )
+            if isinstance(rpc_res, list):
+                rpc_res = rpc_res[0] if rpc_res else None
+            if not rpc_res:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Failed to rename recruitment qualification",
+                )
+            logger.info(
+                f"[RECRUITMENT] Qualification {qualification_id} renamed to '{clean_name}' "
+                f"by {current_user} (synced {rpc_res.get('updated_leads_count', 0)} lead(s))"
+            )
+            return dict(rpc_res)
+        except HTTPException:
+            raise
+        except requests.HTTPError as http_err:
+            http_status, code, message = _extract_postgrest_error(http_err)
+            if code == "P0002":
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Recruitment qualification with id {qualification_id} not found.",
+                )
+            if code == "23505" or http_status == 409:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A recruitment qualification named '{clean_name}' already exists.",
+                )
+            if code == "22023":
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=message or "Qualification name cannot be empty.",
+                )
+            if code == "PGRST202":
+                logger.error(
+                    "[RECRUITMENT] RPC 'rename_recruitment_qualification' not found. "
+                    "Apply add_recruitment_qualifications.sql migration."
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=(
+                        "Atomic qualification rename database function is not installed yet. "
+                        "Apply the recruitment qualifications migration first."
+                    ),
+                )
+            logger.error(f"[RECRUITMENT] HTTP error renaming qualification {qualification_id}: {message}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Database error renaming recruitment qualification: {message}",
+            )
+        except Exception as e:
+            logger.error(f"[RECRUITMENT] Error renaming qualification {qualification_id}: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Database error renaming recruitment qualification: {str(e)}",
+            )
+
+    # Description-only update (does not affect name or recruitment_leads)
+    try:
+        existing_res = (
+            db.table("recruitment_qualifications")
+            .select("qualification_id")
+            .eq("qualification_id", qualification_id)
+            .execute()
+        )
+        if not existing_res.data:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Recruitment qualification with id {qualification_id} not found.",
+            )
+
+        res = (
+            db.table("recruitment_qualifications")
+            .eq("qualification_id", qualification_id)
+            .update({"description": clean_description})
+            .execute()
+        )
+        if not res.data:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to update recruitment qualification {qualification_id}",
+            )
+        logger.info(
+            f"[RECRUITMENT] Qualification {qualification_id} description updated by {current_user}"
+        )
+        return dict(res.data[0])
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error updating qualification {qualification_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error updating recruitment qualification: {str(e)}",
+        )
+
+
+@router.delete("/qualifications/{qualification_id}")
+def delete_recruitment_qualification(
+    qualification_id: int,
+    current_user: str = Depends(verify_permission("manage_recruitment_qualifications")),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    Permanently delete a recruitment qualification option ONLY when no candidates
+    (active or archived) use it.
+    Requires 'manage_recruitment_qualifications' permission and a valid Bearer JWT.
+    """
+    try:
+        rpc_res = db.rpc(
+            "delete_recruitment_qualification",
+            {"p_qualification_id": qualification_id},
+        )
+        if isinstance(rpc_res, list):
+            rpc_res = rpc_res[0] if rpc_res else None
+        if not rpc_res:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to delete recruitment qualification",
+            )
+        qual_name = rpc_res.get("name", "")
+        logger.info(
+            f"[RECRUITMENT] Qualification {qualification_id} ('{qual_name}') deleted by {current_user}"
+        )
+        return {
+            "deleted": True,
+            "qualification_id": rpc_res.get("qualification_id", qualification_id),
+            "name": qual_name,
+            "message": f"Qualification '{qual_name}' deleted successfully.",
+        }
+    except HTTPException:
+        raise
+    except requests.HTTPError as http_err:
+        http_status, code, message = _extract_postgrest_error(http_err)
+        if code == "P0002":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Recruitment qualification with id {qualification_id} not found.",
+            )
+        if code == "23503":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=message or (
+                    "Cannot delete this qualification because candidates use it. "
+                    "Update those candidates to another qualification first."
+                ),
+            )
+        if code == "PGRST202":
+            logger.error(
+                "[RECRUITMENT] RPC 'delete_recruitment_qualification' not found. "
+                "Apply add_recruitment_qualifications.sql migration."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Safe qualification deletion database function is not installed yet. "
+                    "Apply the recruitment qualifications migration first."
+                ),
+            )
+        logger.error(f"[RECRUITMENT] HTTP error deleting qualification {qualification_id}: {message}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error deleting recruitment qualification: {message}",
+        )
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error deleting qualification {qualification_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error deleting recruitment qualification: {str(e)}",
         )
 
 

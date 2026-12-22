@@ -115,6 +115,7 @@ export const PERMISSIONS = {
     VIEW_RECRUITMENT: "view_recruitment",
     MANAGE_RECRUITMENT: "manage_recruitment",
     MANAGE_RECRUITMENT_CATEGORIES: "manage_recruitment_categories",
+    MANAGE_RECRUITMENT_QUALIFICATIONS: "manage_recruitment_qualifications",
     // Tally Data
     VIEW_TALLY_DATA: "view_tally_data",
 } as const;

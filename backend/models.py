@@ -475,6 +475,25 @@ class RecruitmentCategoryUpdate(BaseModel):
     description: Optional[str] = None
 
 
+class RecruitmentQualification(BaseModel):
+    qualification_id: Optional[int] = None
+    name: str
+    description: Optional[str] = None
+    is_active: bool = True
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class RecruitmentQualificationCreate(BaseModel):
+    name: str
+    description: Optional[str] = None
+
+
+class RecruitmentQualificationUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+
+
 class RecruitmentLeadBase(BaseModel):
     candidate_name: str
     email: Optional[str] = None

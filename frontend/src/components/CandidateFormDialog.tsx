@@ -47,6 +47,7 @@ import {
   recruitmentService,
   RecruitmentLead,
   RecruitmentCategory,
+  RecruitmentQualification,
   RecruitmentStatus,
   ALLOWED_RECRUITMENT_STATUSES,
   CreateCandidatePayload,
@@ -59,21 +60,6 @@ const STEPS = [
   "Professional Details",
   "Resume & Questionnaire",
   "Review & Submit",
-];
-
-const QUALIFICATION_OPTIONS = [
-  "B.Sc Chemistry",
-  "M.Sc Chemistry",
-  "B.Tech / B.E. Chemical",
-  "Diploma in Chemical Engineering",
-  "B.Sc Agriculture",
-  "M.Sc Agriculture",
-  "B.Com",
-  "BBA",
-  "MBA / PGDM Marketing",
-  "Higher Secondary (12th)",
-  "Graduate - Other",
-  "Postgraduate - Other",
 ];
 
 const SOURCE_OPTIONS = [
@@ -111,6 +97,9 @@ interface CandidateFormDialogProps {
   categories: RecruitmentCategory[];
   categoriesLoading?: boolean;
   categoriesError?: string | null;
+  qualifications?: RecruitmentQualification[];
+  qualificationsLoading?: boolean;
+  qualificationsError?: string | null;
   initialData?: RecruitmentLead | null;
 }
 
@@ -121,6 +110,9 @@ export default function CandidateFormDialog({
   categories,
   categoriesLoading = false,
   categoriesError = null,
+  qualifications = [],
+  qualificationsLoading = false,
+  qualificationsError = null,
   initialData,
 }: CandidateFormDialogProps) {
   const theme = useTheme();
@@ -812,7 +804,7 @@ export default function CandidateFormDialog({
 
               {/* Highest Qualification */}
               <Grid item xs={12} sm={6}>
-                <FormControl fullWidth size="small">
+                <FormControl fullWidth size="small" disabled={qualificationsLoading}>
                   <InputLabel>Highest Qualification</InputLabel>
                   <Select
                     value={formData.highest_qualification}
@@ -822,12 +814,34 @@ export default function CandidateFormDialog({
                     }
                   >
                     <MenuItem value="">— None Selected —</MenuItem>
-                    {QUALIFICATION_OPTIONS.map((q) => (
-                      <MenuItem key={q} value={q}>
-                        {q}
+                    {qualificationsLoading && (
+                      <MenuItem disabled value="__loading__">
+                        <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                          <CircularProgress size={16} />
+                          <em>Loading qualifications...</em>
+                        </Box>
+                      </MenuItem>
+                    )}
+                    {/* Preserve existing saved value if it is not in the active list */}
+                    {formData.highest_qualification &&
+                      !qualifications.some(
+                        (q) =>
+                          q.name.trim().toLowerCase() ===
+                          formData.highest_qualification.trim().toLowerCase()
+                      ) && (
+                        <MenuItem value={formData.highest_qualification}>
+                          {formData.highest_qualification} (Current)
+                        </MenuItem>
+                      )}
+                    {qualifications.map((q) => (
+                      <MenuItem key={q.qualification_id} value={q.name}>
+                        {q.name}
                       </MenuItem>
                     ))}
                   </Select>
+                  {qualificationsError && (
+                    <FormHelperText error>{qualificationsError}</FormHelperText>
+                  )}
                 </FormControl>
               </Grid>
 

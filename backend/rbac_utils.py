@@ -39,6 +39,7 @@ RECRUITMENT_PERMISSIONS = {
     "view_recruitment",
     "manage_recruitment",
     "manage_recruitment_categories",
+    "manage_recruitment_qualifications",
 }
 
 
@@ -357,7 +358,8 @@ def verify_permission(required_permission: str, require_token: Optional[bool] = 
     """
     Dependency generator for protecting individual endpoints with RBAC and secure token verification.
 
-    For recruitment permissions (view_recruitment, manage_recruitment, manage_recruitment_categories),
+    For recruitment permissions (view_recruitment, manage_recruitment,
+    manage_recruitment_categories, manage_recruitment_qualifications),
     require_token defaults to True.
     For legacy permissions, require_token defaults to False to prevent breaking un-migrated modules.
     """
