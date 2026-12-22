@@ -1485,6 +1485,18 @@ def prepare_orders_export(
     except Exception as e:
         logger.warning(f"Failed to fetch app_users for orders export: {e}")
 
+    # Batch resolve product names once as fallback when an item omits product_name
+    products_map = {}
+    try:
+        prod_res = db.table("products").select("product_id, product_name").execute()
+        products_map = {
+            str(p["product_id"]): p.get("product_name")
+            for p in (prod_res.data or [])
+            if p.get("product_id") is not None and p.get("product_name")
+        }
+    except Exception as e:
+        logger.warning(f"Failed to fetch products for orders export: {e}")
+
     approved_cnt = sum(1 for o in orders if (o.get("status") or "").strip().lower() in ("approved", "accepted"))
     rejected_cnt = sum(1 for o in orders if (o.get("status") or "").strip().lower() == "rejected")
     unconfirmed_cnt = len(orders) - (approved_cnt + rejected_cnt)
@@ -1522,9 +1534,25 @@ def prepare_orders_export(
             formatted_prods = []
             if isinstance(products_list, list):
                 for p in products_list:
-                    qty = p.get("quantity", 1)
-                    total_items += qty
-                    formatted_prods.append(f"{p.get('name', 'Item')} (x{qty})")
+                    if isinstance(p, dict):
+                        qty_raw = p.get("quantity", 1)
+                        try:
+                            qty_num = float(qty_raw)
+                            qty = int(qty_num) if qty_num.is_integer() else qty_num
+                        except (TypeError, ValueError):
+                            qty = 1
+                        total_items += qty
+                        pid = p.get("product_id")
+                        prod_name = (
+                            p.get("product_name")
+                            or p.get("name")
+                            or (products_map.get(str(pid)) if pid is not None else None)
+                            or "Item"
+                        )
+                        prod_name = str(prod_name).strip() or "Item"
+                        formatted_prods.append(f"{prod_name} (x{qty})")
+                    else:
+                        formatted_prods.append(str(p))
                 products_str = ", ".join(formatted_prods)
             else:
                 products_str = str(products_raw)
