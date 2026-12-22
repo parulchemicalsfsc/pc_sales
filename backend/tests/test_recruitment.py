@@ -1916,6 +1916,110 @@ class TestRecruitmentCategoryManagement(unittest.TestCase):
         )
 
 
+class TestRecruitmentLeadPermanentDelete(unittest.TestCase):
+    """Test DELETE /api/recruitment/leads/{lead_id} permission enforcement and RPC mapping."""
+
+    JWT_SECRET = "test-lead-delete-jwt-secret-key-at-least-32-chars"
+
+    def setUp(self):
+        clear_token_cache()
+        clear_user_permission_cache()
+        self.env_patcher = patch.dict(os.environ, {"SUPABASE_JWT_SECRET": self.JWT_SECRET})
+        self.env_patcher.start()
+
+        self.app = FastAPI()
+        self.app.include_router(router, prefix="/api/recruitment")
+        self.mock_db = MagicMock()
+        self.app_user_rows = [{"email": "hr@parulchem.com", "role": "hr_&_administration", "is_active": True}]
+        self.mock_db.table.side_effect = lambda t: (
+            MockQueryBuilder(select_data=self.app_user_rows) if t == "app_users" else MockQueryBuilder()
+        )
+        self.app.dependency_overrides[get_db] = lambda: self.mock_db
+        self.client = TestClient(self.app)
+        self.headers = {"Authorization": f"Bearer {self._make_token('hr@parulchem.com')}"}
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        clear_token_cache()
+        clear_user_permission_cache()
+
+    def _make_token(self, email: str) -> str:
+        now = int(time.time())
+        return jwt.encode(
+            {"sub": f"uid-{email}", "email": email, "aud": "authenticated", "exp": now + 3600},
+            self.JWT_SECRET,
+            algorithm="HS256",
+        )
+
+    @staticmethod
+    def _make_http_error(status_code: int, code: str, message: str):
+        import requests
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.json.return_value = {"code": code, "message": message}
+        resp.text = message
+        return requests.HTTPError(message, response=resp)
+
+    def test_delete_lead_requires_bearer_token(self):
+        res = self.client.delete(
+            "/api/recruitment/leads/1",
+            headers={"x-user-email": "admin@parulchem.com"},
+        )
+        self.assertEqual(res.status_code, 401)
+        self.mock_db.rpc.assert_not_called()
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_delete_lead_requires_manage_recruitment_permission(self, mock_perms):
+        # view_recruitment alone -> 403
+        mock_perms.return_value = {"view_recruitment", "manage_recruitment_categories"}
+        res = self.client.delete("/api/recruitment/leads/1", headers=self.headers)
+        self.assertEqual(res.status_code, 403)
+        self.assertIn("manage_recruitment", res.json()["detail"])
+        self.mock_db.rpc.assert_not_called()
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_delete_lead_atomic_rpc_and_error_mapping(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment"}
+
+        # Success
+        self.mock_db.rpc.return_value = {
+            "deleted": True,
+            "lead_id": 12,
+            "lead_code": "REC-0012",
+            "candidate_name": "Test Candidate",
+            "deleted_activities_count": 3,
+        }
+        res_ok = self.client.delete("/api/recruitment/leads/12", headers=self.headers)
+        self.assertEqual(res_ok.status_code, 200)
+        body = res_ok.json()
+        self.assertTrue(body["deleted"])
+        self.assertEqual(body["lead_id"], 12)
+        self.assertEqual(body["lead_code"], "REC-0012")
+        self.assertEqual(body["deleted_activities_count"], 3)
+        self.mock_db.rpc.assert_called_with("delete_recruitment_lead", {"p_lead_id": 12})
+
+        # Not found (P0002 -> 404)
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "P0002", "not found")
+        self.assertEqual(
+            self.client.delete("/api/recruitment/leads/999", headers=self.headers).status_code,
+            404,
+        )
+
+        # FK conflict (23503 -> 409)
+        self.mock_db.rpc.side_effect = self._make_http_error(409, "23503", "fk conflict")
+        self.assertEqual(
+            self.client.delete("/api/recruitment/leads/12", headers=self.headers).status_code,
+            409,
+        )
+
+        # Missing RPC (migration not yet applied, PGRST202 -> 503)
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "PGRST202", "function not found")
+        self.assertEqual(
+            self.client.delete("/api/recruitment/leads/12", headers=self.headers).status_code,
+            503,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

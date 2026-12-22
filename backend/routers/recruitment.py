@@ -1392,3 +1392,85 @@ def update_recruitment_lead(
             )
 
     return updated_lead
+
+
+@router.delete("/leads/{lead_id}")
+def delete_recruitment_lead(
+    lead_id: int,
+    current_user: str = Depends(verify_permission("manage_recruitment")),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    Permanently delete a candidate lead and its associated recruitment_activities
+    atomically inside a single PostgreSQL transaction.
+
+    Requires 'manage_recruitment' permission and a valid Bearer JWT.
+    Does NOT use soft archival (is_archived) and never deletes recruitment categories
+    or unrelated records.
+
+    Delegates to the PostgreSQL RPC 'delete_recruitment_lead' because
+    recruitment_activities.lead_id uses ON DELETE RESTRICT and is protected by the
+    append-only trigger trg_prevent_recruitment_activity_mutation.
+    """
+    try:
+        rpc_res = db.rpc("delete_recruitment_lead", {"p_lead_id": lead_id})
+        if isinstance(rpc_res, list):
+            rpc_res = rpc_res[0] if rpc_res else None
+        if not rpc_res:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to delete candidate lead",
+            )
+        lead_code = rpc_res.get("lead_code", "")
+        candidate_name = rpc_res.get("candidate_name", "")
+        deleted_activities = rpc_res.get("deleted_activities_count", 0)
+        logger.info(
+            f"[RECRUITMENT] Candidate {lead_id} ({lead_code}, '{candidate_name}') "
+            f"permanently deleted by {current_user} "
+            f"(removed {deleted_activities} activity record(s))"
+        )
+        return {
+            "deleted": True,
+            "lead_id": rpc_res.get("lead_id", lead_id),
+            "lead_code": lead_code,
+            "candidate_name": candidate_name,
+            "deleted_activities_count": deleted_activities,
+            "message": f"Candidate '{candidate_name}' ({lead_code}) permanently deleted.",
+        }
+    except HTTPException:
+        raise
+    except requests.HTTPError as http_err:
+        http_status, code, message = _extract_postgrest_error(http_err)
+        if code == "P0002":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Candidate lead with id {lead_id} not found.",
+            )
+        if code == "23503":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=message or "Cannot delete candidate due to related database records.",
+            )
+        if code == "PGRST202":
+            logger.error(
+                "[RECRUITMENT] RPC 'delete_recruitment_lead' not found. "
+                "Apply add_recruitment_lead_permanent_delete.sql migration."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Permanent candidate deletion database function is not installed yet. "
+                    "Apply the add_recruitment_lead_permanent_delete.sql migration first."
+                ),
+            )
+        logger.error(f"[RECRUITMENT] HTTP error deleting candidate lead {lead_id}: {message}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error deleting candidate lead: {message}",
+        )
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error deleting candidate lead {lead_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error deleting candidate lead: {str(e)}",
+        )

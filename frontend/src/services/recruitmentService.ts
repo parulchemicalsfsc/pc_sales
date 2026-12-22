@@ -190,6 +190,15 @@ export type UpdateCandidatePayload = Partial<CreateCandidatePayload> & {
   is_archived?: boolean;
 };
 
+export interface DeleteCandidateResponse {
+  deleted: boolean;
+  lead_id: number;
+  lead_code: string;
+  candidate_name: string;
+  deleted_activities_count: number;
+  message: string;
+}
+
 // ── Service ──────────────────────────────────────────────────────────────────
 
 const normalizeCategory = (cat: any): RecruitmentCategory => ({
@@ -328,6 +337,17 @@ export const recruitmentService = {
    */
   updateLead: async (leadId: number, payload: UpdateCandidatePayload): Promise<RecruitmentLead> => {
     const res = await apiClient.patch<RecruitmentLead>(`/api/recruitment/leads/${leadId}`, payload);
+    return res.data;
+  },
+
+  /**
+   * Permanently delete a candidate lead and its activity history
+   * (manage_recruitment permission required).
+   */
+  deleteLead: async (leadId: number): Promise<DeleteCandidateResponse> => {
+    const res = await apiClient.delete<DeleteCandidateResponse>(
+      `/api/recruitment/leads/${leadId}`
+    );
     return res.data;
   },
 

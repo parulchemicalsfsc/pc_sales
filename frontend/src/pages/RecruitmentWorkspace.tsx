@@ -14,6 +14,10 @@ import {
   FormControl,
   InputLabel,
   InputAdornment,
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogActions,
   Drawer,
   Divider,
   Alert,
@@ -55,6 +59,8 @@ import {
   Link as LinkIcon,
   Edit as EditIcon,
   Category as CategoryIcon,
+  DeleteOutline as DeleteIcon,
+  WarningAmber as WarningIcon,
 } from "@mui/icons-material";
 import { useAuth } from "../contexts/AuthContext";
 import { PERMISSIONS } from "../config/permissions";
@@ -111,6 +117,8 @@ export default function RecruitmentWorkspace() {
   // Strictly permission-based check (avoids role-name shortcuts or localStorage fallback)
   const canManageCategories =
     permissionsLoaded && permissions.has(PERMISSIONS.MANAGE_RECRUITMENT_CATEGORIES);
+  const canManageRecruitment =
+    permissionsLoaded && permissions.has(PERMISSIONS.MANAGE_RECRUITMENT);
 
   // ── State: Data & Pagination ───────────────────────────────────────────────
   const [leads, setLeads] = useState<RecruitmentLead[]>([]);
@@ -167,6 +175,11 @@ export default function RecruitmentWorkspace() {
 
   // ── State: Category Management Dialog ──────────────────────────────────────
   const [manageCategoriesOpen, setManageCategoriesOpen] = useState<boolean>(false);
+
+  // ── State: Permanent Candidate Deletion Dialog ─────────────────────────────
+  const [deleteTarget, setDeleteTarget] = useState<RecruitmentLead | null>(null);
+  const [deletingCandidate, setDeletingCandidate] = useState<boolean>(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // ── State: Feedback Snackbars ──────────────────────────────────────────────
   const [snackbar, setSnackbar] = useState<{
@@ -356,6 +369,68 @@ export default function RecruitmentWorkspace() {
     []
   );
 
+  // ── Permanent Candidate Deletion Handlers ──────────────────────────────────
+  const handleOpenDeleteDialog = (lead: RecruitmentLead) => {
+    setDeleteError(null);
+    setDeleteTarget(lead);
+  };
+
+  const handleCloseDeleteDialog = () => {
+    if (deletingCandidate) return;
+    setDeleteTarget(null);
+    setDeleteError(null);
+  };
+
+  const handleConfirmDeleteCandidate = async () => {
+    if (!deleteTarget || deletingCandidate) return;
+    setDeletingCandidate(true);
+    setDeleteError(null);
+
+    try {
+      const resp = await recruitmentService.deleteLead(deleteTarget.lead_id);
+      if (!isMountedRef.current) return;
+
+      const deletedId = deleteTarget.lead_id;
+      const deletedName = resp.candidate_name || deleteTarget.candidate_name;
+      const deletedCode = resp.lead_code || deleteTarget.lead_code;
+
+      setDeleteTarget(null);
+      setDeleteError(null);
+
+      // Close details drawer if the deleted candidate was open
+      if (selectedLead && selectedLead.lead_id === deletedId) {
+        setDrawerOpen(false);
+        setSelectedLead(null);
+        setActivities([]);
+      }
+
+      setSnackbar({
+        open: true,
+        message: `Candidate ${deletedName} (${deletedCode}) permanently deleted.`,
+        severity: "success",
+      });
+
+      // Step back a page if we removed the last row on a non-first page
+      if (leads.length === 1 && paginationModel.page > 0) {
+        setPaginationModel((p) => ({ ...p, page: p.page - 1 }));
+      } else {
+        fetchLeads();
+      }
+    } catch (err: any) {
+      if (!isMountedRef.current) return;
+      const detail = err?.response?.data?.detail;
+      const msg =
+        typeof detail === "string" && detail.trim()
+          ? detail
+          : err?.message || "Failed to delete candidate. Please try again.";
+      setDeleteError(msg);
+    } finally {
+      if (isMountedRef.current) {
+        setDeletingCandidate(false);
+      }
+    }
+  };
+
   const handleClearFilters = () => {
     setSearchTerm("");
     setDebouncedSearch("");
@@ -509,30 +584,47 @@ export default function RecruitmentWorkspace() {
     {
       field: "actions",
       headerName: "Actions",
-      width: 110,
+      width: canManageRecruitment ? 150 : 110,
       sortable: false,
       align: "center",
       headerAlign: "center",
       renderCell: (params: GridRenderCellParams<RecruitmentLead>) => (
-        <Button
-          size="small"
-          variant="outlined"
-          startIcon={<VisibilityIcon sx={{ fontSize: 16 }} />}
-          onClick={(e) => {
-            e.stopPropagation();
-            handleOpenDetails(params.row);
-          }}
-          sx={{
-            py: 0.25,
-            px: 1,
-            textTransform: "none",
-            fontSize: "0.75rem",
-            fontWeight: 600,
-            borderRadius: 1.5,
-          }}
-        >
-          View
-        </Button>
+        <Box sx={{ display: "inline-flex", alignItems: "center", gap: 0.5 }}>
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={<VisibilityIcon sx={{ fontSize: 16 }} />}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleOpenDetails(params.row);
+            }}
+            sx={{
+              py: 0.25,
+              px: 1,
+              textTransform: "none",
+              fontSize: "0.75rem",
+              fontWeight: 600,
+              borderRadius: 1.5,
+            }}
+          >
+            View
+          </Button>
+          {canManageRecruitment && (
+            <Tooltip title="Delete Candidate">
+              <IconButton
+                size="small"
+                color="error"
+                aria-label={`Delete ${params.row.candidate_name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleOpenDeleteDialog(params.row);
+                }}
+              >
+                <DeleteIcon sx={{ fontSize: 18 }} />
+              </IconButton>
+            </Tooltip>
+          )}
+        </Box>
       ),
     },
   ];
@@ -913,6 +1005,18 @@ export default function RecruitmentWorkspace() {
                     Edit
                   </Button>
                 </PermissionGate>
+                {canManageRecruitment && (
+                  <Tooltip title="Permanently Delete Candidate">
+                    <IconButton
+                      size="small"
+                      color="error"
+                      aria-label={`Delete ${selectedLead.candidate_name}`}
+                      onClick={() => handleOpenDeleteDialog(selectedLead)}
+                    >
+                      <DeleteIcon sx={{ fontSize: 18 }} />
+                    </IconButton>
+                  </Tooltip>
+                )}
                 <IconButton onClick={handleCloseDrawer} size="small">
                   <CloseIcon />
                 </IconButton>
@@ -1380,6 +1484,61 @@ export default function RecruitmentWorkspace() {
           onNotify={handleCategoryNotify}
         />
       )}
+
+      {/* ── Permanent Candidate Delete Confirmation Dialog ───────────────────── */}
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onClose={handleCloseDeleteDialog}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle sx={{ display: "flex", alignItems: "center", gap: 1, fontWeight: 700 }}>
+          <WarningIcon color="error" />
+          Permanently Delete Candidate
+        </DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" sx={{ mb: 1.5 }}>
+            Are you sure you want to delete{" "}
+            <strong>{deleteTarget?.candidate_name}</strong>{" "}
+            (<strong>{deleteTarget?.lead_code}</strong>)?
+          </Typography>
+          <Alert severity="error" sx={{ mb: deleteError ? 1.5 : 0, borderRadius: 2 }}>
+            This action is <strong>permanent and cannot be undone</strong>. The candidate
+            record and its associated activity history will be permanently removed.
+          </Alert>
+          {deleteError && (
+            <Alert severity="warning" sx={{ borderRadius: 2 }}>
+              {deleteError}
+            </Alert>
+          )}
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button
+            onClick={handleCloseDeleteDialog}
+            color="inherit"
+            disabled={deletingCandidate}
+            sx={{ textTransform: "none" }}
+          >
+            Cancel
+          </Button>
+          <Button
+            onClick={handleConfirmDeleteCandidate}
+            variant="contained"
+            color="error"
+            disabled={deletingCandidate}
+            startIcon={
+              deletingCandidate ? (
+                <CircularProgress size={14} color="inherit" />
+              ) : (
+                <DeleteIcon fontSize="small" />
+              )
+            }
+            sx={{ textTransform: "none", fontWeight: 600 }}
+          >
+            {deletingCandidate ? "Deleting..." : "Delete Permanently"}
+          </Button>
+        </DialogActions>
+      </Dialog>
 
       {/* ── Notification Feedback Snackbar ───────────────────────────────────── */}
       <Snackbar
