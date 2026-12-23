@@ -110,7 +110,7 @@ def audit_vouchers(
             )
             if company:
                 q = q.eq("company_name", company)
-            q = q.range(offset, offset + _AUDIT_PAGE_SIZE - 1)
+            q = q.order("company_name").order("voucher_id").range(offset, offset + _AUDIT_PAGE_SIZE - 1)
             res = q.execute()
             page = res.data or []
             all_rows.extend(page)
@@ -239,6 +239,7 @@ def reconcile_cleanup(
                 .select("voucher_id")
                 .eq("is_deleted", False)
                 .eq("company_name", company)
+                .order("voucher_id")
                 .range(offset, offset + _AUDIT_PAGE_SIZE - 1)
                 .execute()
             )
@@ -265,10 +266,14 @@ def reconcile_cleanup(
         _CLEANUP_BATCH = 50
         for i in range(0, len(stale_ids), _CLEANUP_BATCH):
             batch = stale_ids[i:i + _CLEANUP_BATCH]
-            db.table("tally_vouchers").update({
-                "is_deleted": True,
-                "deleted_at": deleted_at,
-            }).eq("company_name", company).in_("voucher_id", batch).execute()
+            (
+                db.table("tally_vouchers")
+                .eq("company_name", company)
+                .eq("is_deleted", False)
+                .in_("voucher_id", batch)
+                .update({"is_deleted": True, "deleted_at": deleted_at})
+                .execute()
+            )
 
         return {
             "soft_deleted": len(stale_ids),
