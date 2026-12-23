@@ -644,6 +644,16 @@ export interface TallyVoucher {
   alter_id?: string;
 }
 
+export interface TallyCustomerLedger {
+  company_name: string;
+  customer_name: string;
+  customer_group?: string;
+  books_beginning_date: string;
+  opening_balance: number;
+  tally_closing_balance: number;
+  balance_as_of: string;
+}
+
 export interface TallyStats {
   total_active: number;
   total_deleted: number;

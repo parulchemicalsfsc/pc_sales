@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import {
   Box,
   Card,
@@ -46,7 +46,8 @@ import {
 } from "@mui/icons-material";
 import { DataGrid, GridColDef, GridRenderCellParams } from "@mui/x-data-grid";
 import { tallyAPI } from "../services/api";
-import type { TallyVoucher, TallyStats, TallyFilterOptions } from "../types";
+import type { TallyVoucher, TallyStats, TallyFilterOptions, TallyCustomerLedger } from "../types";
+import { summarizeCustomerLedger } from "../utils/tallyLedger";
 import { TableSkeleton } from "../components/Skeletons";
 
 export default function TallyData() {
@@ -90,6 +91,9 @@ export default function TallyData() {
 
   // Customer Breakdown State
   const [customerVouchers, setCustomerVouchers] = useState<TallyVoucher[]>([]);
+  const [customerLedger, setCustomerLedger] = useState<TallyCustomerLedger | null>(null);
+  const customerRequest = useRef(0);
+  const [customerLoadError, setCustomerLoadError] = useState(false);
   const [customerLoading, setCustomerLoading] = useState(false);
   const [customerPage, setCustomerPage] = useState(0);
   const [customerRowsPerPage, setCustomerRowsPerPage] = useState(50);
@@ -166,27 +170,26 @@ export default function TallyData() {
 
   // Fetch full customer statement for Customer Breakdown view
   const fetchCustomerBreakdown = useCallback(async (custName: string) => {
-    if (!custName) {
-      setCustomerVouchers([]);
+    const request = ++customerRequest.current;
+    setCustomerVouchers([]);
+    setCustomerLedger(null);
+    setCustomerLoadError(false);
+    if (!custName || !selectedCompany) {
+      setCustomerLoading(false);
       return;
     }
     setCustomerLoading(true);
     setCustomerPage(0);
     try {
-      const params: any = {
-        customer: custName,
-        page: 1,
-        page_size: 5000, // Load full customer ledger so true running balance & grand totals calculate accurately
-        order: "asc",
-      };
-      if (selectedCompany) params.company = selectedCompany;
-      const res = await tallyAPI.getVouchers(params);
-      setCustomerVouchers(res.data || []);
+      const res = await tallyAPI.getCustomerLedger({ customer: custName, company: selectedCompany });
+      if (request !== customerRequest.current) return;
+      setCustomerVouchers(res.vouchers || []);
+      setCustomerLedger(res.ledger || null);
     } catch (err) {
+      if (request === customerRequest.current) setCustomerLoadError(true);
       console.error("Failed to load customer breakdown", err);
-      setCustomerVouchers([]);
     } finally {
-      setCustomerLoading(false);
+      if (request === customerRequest.current) setCustomerLoading(false);
     }
   }, [selectedCompany]);
 
@@ -201,10 +204,16 @@ export default function TallyData() {
   }, [fetchVouchers, viewMode]);
 
   useEffect(() => {
-    if (viewMode === "customer" && selectedCustomer) {
+    if (viewMode === "customer") {
       fetchCustomerBreakdown(selectedCustomer);
     }
   }, [viewMode, selectedCustomer, fetchCustomerBreakdown]);
+
+  useEffect(() => {
+    if (viewMode === "customer" && !selectedCompany && filterOptions.companies?.length === 1) {
+      setSelectedCompany(filterOptions.companies[0]);
+    }
+  }, [viewMode, selectedCompany, filterOptions.companies]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -285,124 +294,13 @@ export default function TallyData() {
   };
 
   // Customer Breakdown Totals & Running Balance matching Mock DB Viewer
-  const customerSummary = useMemo(() => {
-    // Check if any voucher contains customer metadata / opening balance
-    const firstWithExtra = customerVouchers.find(
-      (v) =>
-        v.extra_fields &&
-        (v.extra_fields._opening_balance !== undefined ||
-          v.extra_fields["Opening Balance"] !== undefined)
-    );
-    const rawOpBal = firstWithExtra?.extra_fields?._opening_balance ?? 0;
-    const grandOpeningBalance = Number(rawOpBal) || 0;
-    const grandOpeningBalanceType =
-      firstWithExtra?.extra_fields?._opening_balance_type ||
-      (grandOpeningBalance >= 0 ? "Dr" : "Cr");
-    const customerGroup =
-      firstWithExtra?.extra_fields?._customer_group ||
-      firstWithExtra?.extra_fields?.["Customer Group"] ||
-      "Sundry Debtors";
+  const customerSummary = useMemo(
+    () => summarizeCustomerLedger(customerVouchers, customerLedger, dateFrom, dateTo, search),
+    [customerVouchers, customerLedger, dateFrom, dateTo, search]
+  );
+  const formatBalance = (value: number) =>
+    Number.isFinite(value) ? `${formatINR(Math.abs(value))} ${value >= 0 ? "Dr" : "Cr"}` : "—";
 
-    // 1. All-time Grand Totals across all vouchers for this customer
-    let grandTotalDebit = 0;
-    let grandTotalCredit = 0;
-    for (const v of customerVouchers) {
-      grandTotalDebit += Number(v.debit || 0);
-      grandTotalCredit += Number(v.credit || 0);
-    }
-    const grandClosingBalance = grandOpeningBalance + grandTotalDebit - grandTotalCredit;
-    const grandClosingBalanceType = grandClosingBalance >= 0 ? "Dr" : "Cr";
-
-    // 2. Filter by search query if user typed anything in search box
-    let filtered = [...customerVouchers];
-    if (search.trim()) {
-      const q = search.trim().toLowerCase();
-      filtered = filtered.filter(
-        (v) =>
-          (v.voucher_no || "").toLowerCase().includes(q) ||
-          (v.customer_name || "").toLowerCase().includes(q) ||
-          (v.particulars || "").toLowerCase().includes(q) ||
-          (v.narration || "").toLowerCase().includes(q) ||
-          (v.items_summary || "").toLowerCase().includes(q)
-      );
-    }
-
-    // Sort chronologically for accounting roll-forward
-    const sorted = filtered.sort((a, b) => {
-      const d1 = a.date || "";
-      const d2 = b.date || "";
-      return d1.localeCompare(d2);
-    });
-
-    const hasDateFilter = Boolean(dateFrom || dateTo);
-
-    // Calculate period opening balance (incorporate all transactions prior to dateFrom)
-    let priorDebit = 0;
-    let priorCredit = 0;
-    if (dateFrom) {
-      for (const v of sorted) {
-        if ((v.date || "") < dateFrom) {
-          priorDebit += Number(v.debit || 0);
-          priorCredit += Number(v.credit || 0);
-        }
-      }
-    }
-    const periodOpeningBalance = grandOpeningBalance + priorDebit - priorCredit;
-    const periodOpeningBalanceType = periodOpeningBalance >= 0 ? "Dr" : "Cr";
-
-    // Filter in-period vouchers
-    const inPeriodVouchers = sorted.filter((v) => {
-      const d = v.date || "";
-      if (dateFrom && d < dateFrom) return false;
-      if (dateTo && d > dateTo) return false;
-      return true;
-    });
-
-    let periodTotalDebit = 0;
-    let periodTotalCredit = 0;
-    let runningBalance = periodOpeningBalance;
-
-    const withRunningBalance = inPeriodVouchers.map((v) => {
-      const deb = Number(v.debit || 0);
-      const cred = Number(v.credit || 0);
-      periodTotalDebit += deb;
-      periodTotalCredit += cred;
-      runningBalance += deb - cred;
-      return {
-        ...v,
-        running_balance: runningBalance,
-        running_balance_str:
-          runningBalance > 0
-            ? `${formatINR(runningBalance)} Dr`
-            : runningBalance < 0
-            ? `${formatINR(Math.abs(runningBalance))} Cr`
-            : "₹0.00",
-      };
-    });
-
-    const periodClosingBalance = periodOpeningBalance + periodTotalDebit - periodTotalCredit;
-    const periodClosingBalanceType = periodClosingBalance >= 0 ? "Dr" : "Cr";
-
-    return {
-      customerGroup,
-      // All-time Grand Totals
-      grandOpeningBalance,
-      grandOpeningBalanceType,
-      grandTotalDebit,
-      grandTotalCredit,
-      grandClosingBalance,
-      grandClosingBalanceType,
-      // Period / Filtered Stats
-      hasDateFilter,
-      periodOpeningBalance,
-      periodOpeningBalanceType,
-      periodTotalDebit,
-      periodTotalCredit,
-      periodClosingBalance,
-      periodClosingBalanceType,
-      records: withRunningBalance,
-    };
-  }, [customerVouchers, search, dateFrom, dateTo]);
 
   // Reset customer page when any filter changes
   useEffect(() => {
@@ -781,11 +679,12 @@ export default function TallyData() {
                 value={selectedCompany}
                 onChange={(e) => {
                   setSelectedCompany(e.target.value);
+                  setSelectedCustomer("");
                   setPage(0);
                 }}
               >
                 <MenuItem value="">
-                  <em>All Companies</em>
+                  <em>{viewMode === "customer" ? "Select company" : "All Companies"}</em>
                 </MenuItem>
                 {(filterOptions.companies || []).map((co) => (
                   <MenuItem key={co} value={co}>
@@ -828,6 +727,7 @@ export default function TallyData() {
                 fullWidth
                 size="small"
                 label="Customer / Party"
+                disabled={viewMode === "customer" && !selectedCompany}
                 value={selectedCustomer}
                 onChange={(e) => {
                   setSelectedCustomer(e.target.value);
@@ -963,7 +863,7 @@ export default function TallyData() {
       ) : (
         /* Customer Breakdown View - 1-to-1 Parity with Desktop Mock DB Viewer */
         <Box sx={{ display: "flex", flexDirection: "column", gap: 3 }}>
-          {selectedCustomer ? (
+          {selectedCustomer && selectedCompany ? (
             <>
               {/* Top Bubble: Customer Ledger Info & Grand Total Overall Standing */}
               <Paper
@@ -990,6 +890,21 @@ export default function TallyData() {
                   </Typography>
                 </Box>
 
+                {customerLoading ? (
+                  <Typography color="text.secondary">Loading customer ledger…</Typography>
+                ) : customerLoadError ? (
+                  <Typography color="error">Could not load the customer ledger. Please refresh.</Typography>
+                ) : customerLedger ? (
+                  <Typography variant="body2">
+                    Tally closing as of {customerLedger.balance_as_of}: {formatBalance(Number(customerLedger.tally_closing_balance))}
+                    {" | "}PC Sales: {formatBalance(customerSummary.cloudClosingAsOf)}
+                    {" | "}{Math.abs(customerSummary.cloudClosingAsOf - Number(customerLedger.tally_closing_balance)) < 0.005
+                      ? "Matched" : `Difference: ${formatINR(Math.abs(customerSummary.cloudClosingAsOf - Number(customerLedger.tally_closing_balance)))}`}
+                  </Typography>
+                ) : (
+                  <Typography color="warning.main">Opening balance unavailable. Run Full Sync using the updated connector.</Typography>
+                )}
+
                 {/* Bottom Row: 4 All-Time Grand Total Metric Cards */}
                 <Grid container spacing={2}>
                   <Grid item xs={12} sm={6} md={3}>
@@ -1012,8 +927,7 @@ export default function TallyData() {
                           OPENING BALANCE
                         </Typography>
                         <Typography variant="h6" sx={{ fontWeight: 700, color: "warning.main" }}>
-                          {formatINR(Math.abs(customerSummary.grandOpeningBalance))}{" "}
-                          {customerSummary.grandOpeningBalanceType}
+                          {formatBalance(customerSummary.grandOpeningBalance)}
                         </Typography>
                       </Box>
                     </Paper>
@@ -1100,8 +1014,7 @@ export default function TallyData() {
                                 : "success.main",
                           }}
                         >
-                          {formatINR(Math.abs(customerSummary.grandClosingBalance))}{" "}
-                          {customerSummary.grandClosingBalanceType}
+                          {formatBalance(customerSummary.grandClosingBalance)}
                         </Typography>
                       </Box>
                     </Paper>
@@ -1140,8 +1053,7 @@ export default function TallyData() {
                             PERIOD OPENING BALANCE
                           </Typography>
                           <Typography variant="subtitle1" sx={{ fontWeight: 700, color: "warning.main" }}>
-                            {formatINR(Math.abs(customerSummary.periodOpeningBalance))}{" "}
-                            {customerSummary.periodOpeningBalanceType}
+                            {formatBalance(customerSummary.periodOpeningBalance)}
                           </Typography>
                         </Box>
                       </Paper>
@@ -1228,8 +1140,7 @@ export default function TallyData() {
                                   : "success.main",
                             }}
                           >
-                            {formatINR(Math.abs(customerSummary.periodClosingBalance))}{" "}
-                            {customerSummary.periodClosingBalanceType}
+                            {formatBalance(customerSummary.periodClosingBalance)}
                           </Typography>
                         </Box>
                       </Paper>
@@ -1350,8 +1261,7 @@ export default function TallyData() {
                                     whiteSpace: "nowrap",
                                   }}
                                 >
-                                  {formatINR(Math.abs((row as any).running_balance))}{" "}
-                                  {isDr ? "Dr" : "Cr"}
+                                  {formatBalance(row.running_balance)}
                                 </TableCell>
                                 <TableCell align="center">
                                   <IconButton size="small">

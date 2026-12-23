@@ -1453,6 +1453,10 @@ export function formatError(err: any): string {
 
 // Tally Integration API
 export const tallyAPI = {
+  getCustomerLedger: async (params: { company: string; customer: string }) => {
+    const response = await apiClient.get("/api/tally/customer-ledger", { params });
+    return response.data;
+  },
   getVouchers: async (params?: {
     page?: number;
     page_size?: number;
