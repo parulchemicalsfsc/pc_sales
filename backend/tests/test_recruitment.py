@@ -161,6 +161,9 @@ class MockQueryBuilder:
         self.updated_data = data
         return self
 
+    def execute_all(self, batch_size: int = 1000):
+        return self.execute()
+
     def execute(self):
         res = MagicMock()
         if self._is_insert:
@@ -540,9 +543,17 @@ class TestRecruitmentApiEndpoints(unittest.TestCase):
 
         self.mock_db.table.side_effect = dynamic_router
 
-        # Attempt to modify status and also maliciously alter lead_code and created_by
+        self.mock_db.rpc.return_value = {
+            "changed": True,
+            "lead": {**existing_lead, "status": "Shortlisted", "status_notes": "Approved for interview"},
+            "history_entry": {"id": 1, "new_status": "Shortlisted"},
+            "activity": {"activity_id": 202},
+        }
+
+        # Attempt to modify status (with required comment) and maliciously alter lead_code/created_by/lead_id
         patch_payload = {
             "status": "Shortlisted",
+            "status_notes": "Approved for interview",
             "lead_code": "HACKED-CODE",
             "created_by": "hacker@evil.com",
             "lead_id": 9999,
@@ -550,15 +561,22 @@ class TestRecruitmentApiEndpoints(unittest.TestCase):
 
         res = self.client.patch("/api/recruitment/leads/10", json=patch_payload, headers=self.admin_headers)
         self.assertEqual(res.status_code, 200)
-
-        # Inspect updated_data sent to DB
-        updated = leads_builder.updated_data
-        self.assertEqual(updated["status"], "Shortlisted")
-        self.assertNotIn("lead_code", updated)
-        self.assertNotIn("created_by", updated)
-        self.assertNotIn("lead_id", updated)
-        self.assertNotIn("city", updated)  # city was omitted in PATCH, so untouched!
-        self.assertIn("updated_at", updated)
+        self.assertEqual(res.json()["status"], "Shortlisted")
+        self.assertEqual(res.json()["lead_code"], "REC-0010")
+        self.assertEqual(res.json()["created_by"], "original_creator@parulchem.com")
+        self.mock_db.rpc.assert_called_with(
+            "change_recruitment_lead_status",
+            {
+                "p_lead_id": 10,
+                "p_new_status": "Shortlisted",
+                "p_comment": "Approved for interview",
+                "p_changed_by": "admin@parulchem.com",
+                "p_follow_up_date": None,
+                "p_update_follow_up": False,
+            },
+        )
+        # Non-status update table path was not invoked with forbidden fields
+        self.assertIsNone(leads_builder.updated_data)
 
     @patch("rbac_utils.get_user_permissions")
     def test_create_lead_inactive_category_400(self, mock_perms):
@@ -666,11 +684,32 @@ class TestRecruitmentApiEndpoints(unittest.TestCase):
 
         self.mock_db.table.side_effect = table_router
 
+        self.mock_db.rpc.return_value = {
+            "changed": True,
+            "lead": updated_lead,
+            "history_entry": {
+                "id": 1,
+                "old_status": "Lead Generated",
+                "new_status": "Shortlisted",
+                "comment": "Passed technical test",
+                "entry_type": "status_change",
+                "changed_by": "admin@parulchem.com",
+            },
+            "activity": {
+                "activity_id": 101,
+                "activity_type": "Status Change",
+                "old_status": "Lead Generated",
+                "new_status": "Shortlisted",
+                "logged_by": "admin@parulchem.com",
+                "follow_up_date": "2026-11-01",
+            },
+        }
+
         res = self.client.post(
             "/api/recruitment/leads/10/status",
             json={
                 "status": "Shortlisted",
-                "status_notes": "Passed technical test",
+                "comment": "Passed technical test",
                 "follow_up_date": "2026-11-01",
             },
             headers=self.admin_headers,
@@ -678,16 +717,21 @@ class TestRecruitmentApiEndpoints(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         body = res.json()
         self.assertTrue(body["success"])
+        self.assertTrue(body["changed"])
         self.assertTrue(body["activity_logged"])
         self.assertEqual(body["lead"]["status"], "Shortlisted")
-
-        # Verify activity was recorded with old/new status and trusted logged_by
-        act_data = act_builder.inserted_data
-        self.assertEqual(act_data["activity_type"], "Status Change")
-        self.assertEqual(act_data["old_status"], "Lead Generated")
-        self.assertEqual(act_data["new_status"], "Shortlisted")
-        self.assertEqual(act_data["logged_by"], "admin@parulchem.com")
-        self.assertEqual(act_data["follow_up_date"], "2026-11-01")
+        self.assertEqual(body["history_entry"]["changed_by"], "admin@parulchem.com")
+        self.mock_db.rpc.assert_called_with(
+            "change_recruitment_lead_status",
+            {
+                "p_lead_id": 10,
+                "p_new_status": "Shortlisted",
+                "p_comment": "Passed technical test",
+                "p_changed_by": "admin@parulchem.com",
+                "p_follow_up_date": "2026-11-01",
+                "p_update_follow_up": True,
+            },
+        )
 
     @patch("rbac_utils.get_user_permissions")
     def test_status_change_invalid_status_422(self, mock_perms):
@@ -719,35 +763,19 @@ class TestRecruitmentApiEndpoints(unittest.TestCase):
 
     @patch("rbac_utils.get_user_permissions")
     def test_status_change_activity_failure_explicit_handling(self, mock_perms):
-        """Verify explicit fallback when lead updates but activity logging fails across REST calls."""
+        """Verify atomic RPC failure rolls back status change and returns 500."""
         mock_perms.return_value = {"manage_recruitment"}
         existing_lead = {"lead_id": 10, "status": "Lead Generated"}
-        updated_lead = {**existing_lead, "status": "Rejected"}
-        lead_builder = MockQueryBuilder(select_data=[existing_lead], update_return=[updated_lead])
-
-        # Faulty activity builder that raises an exception on execute()
-        failing_act_builder = MockQueryBuilder()
-        failing_act_builder.execute = MagicMock(side_effect=Exception("Database connection timeout"))
-
-        def table_router(table_name):
-            if table_name == "recruitment_leads":
-                return lead_builder
-            elif table_name == "recruitment_activities":
-                return failing_act_builder
-            return MockQueryBuilder()
-
-        self.mock_db.table.side_effect = table_router
+        self.mock_db.table.return_value = MockQueryBuilder(select_data=[existing_lead])
+        self.mock_db.rpc.side_effect = Exception("Database connection timeout")
 
         res = self.client.post(
             "/api/recruitment/leads/10/status",
-            json={"status": "Rejected"},
+            json={"status": "Rejected", "comment": "Failed interview"},
             headers=self.admin_headers,
         )
-        self.assertEqual(res.status_code, 200)
-        body = res.json()
-        self.assertTrue(body["success"])
-        self.assertFalse(body["activity_logged"])
-        self.assertIn("Database connection timeout", body["activity_error"])
+        self.assertEqual(res.status_code, 500)
+        self.assertIn("Database connection timeout", res.json()["detail"])
 
     @patch("rbac_utils.get_user_permissions")
     def test_status_change_db_failure_500(self, mock_perms):
@@ -987,17 +1015,23 @@ class TestRecruitmentApiEndpoints(unittest.TestCase):
 
         self.mock_db.table.side_effect = table_router
 
+        self.mock_db.rpc.return_value = {
+            "changed": True,
+            "lead": {**existing_lead, "status": "Rejected"},
+            "history_entry": {"id": 1, "changed_by": "admin@parulchem.com"},
+            "activity": {"activity_id": 100, "logged_by": "admin@parulchem.com"},
+        }
         spoofed_payload = {
             "status": "Rejected",
-            "status_notes": "Not qualified",
+            "comment": "Not qualified",
             "logged_by": "unauthorized_forger@parulchem.com",
         }
         res = self.client.post("/api/recruitment/leads/7/status", json=spoofed_payload, headers=self.admin_headers)
         self.assertEqual(res.status_code, 200)
 
-        inserted = act_builder.inserted_data
-        self.assertEqual(inserted["logged_by"], "admin@parulchem.com")
-        self.assertNotEqual(inserted["logged_by"], "unauthorized_forger@parulchem.com")
+        call_args = self.mock_db.rpc.call_args[0][1]
+        self.assertEqual(call_args["p_changed_by"], "admin@parulchem.com")
+        self.assertNotEqual(call_args["p_changed_by"], "unauthorized_forger@parulchem.com")
 
     @patch("rbac_utils.get_user_permissions")
     def test_get_follow_ups_filter_types(self, mock_perms):
@@ -1409,15 +1443,21 @@ class TestRecruitmentHrRbac(unittest.TestCase):
 
         self.mock_db.table.side_effect = table_router
 
-        # 1. Change status
+        # 1. Change status (via atomic RPC with required comment)
+        self.mock_db.rpc.return_value = {
+            "changed": True,
+            "lead": {**existing_lead, "status": "Shortlisted"},
+            "history_entry": {"id": 1, "changed_by": self.hr_email},
+            "activity": {"activity_id": 10, "logged_by": self.hr_email, "activity_type": "Status Change"},
+        }
         status_payload = {
             "status": "Shortlisted",
-            "summary": "Passed initial HR telephone screening",
+            "comment": "Passed initial HR telephone screening",
         }
         res_status = self.client.post("/api/recruitment/leads/1/status", json=status_payload, headers=self.hr_headers)
         self.assertEqual(res_status.status_code, 200)
-        self.assertEqual(act_builder.inserted_data["logged_by"], self.hr_email)
-        self.assertEqual(act_builder.inserted_data["activity_type"], "Status Change")
+        self.assertEqual(self.mock_db.rpc.call_args[0][1]["p_changed_by"], self.hr_email)
+        self.assertEqual(res_status.json()["activity"]["activity_type"], "Status Change")
 
         # 2. Record note/activity
         act_payload = {
@@ -2409,6 +2449,591 @@ class TestRecruitmentMonthFilterAndScreening(unittest.TestCase):
                 self.assertEqual(
                     res.json()["questionnaire_responses"]["willing_to_relocate"], val
                 )
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_profile_in_process_status_supported_everywhere(self, mock_perms):
+        mock_perms.return_value = {"view_recruitment", "manage_recruitment"}
+
+        # Validation accepts new status and preserves existing statuses
+        self.assertIn("Profile in Process", ALLOWED_STATUSES)
+        self.assertEqual(validate_candidate_status("Profile in Process"), "Profile in Process")
+
+        # Create candidate with Profile in Process
+        created_lead = {
+            "lead_id": 21,
+            "lead_code": "REC-0021",
+            "candidate_name": "Asha Verma",
+            "phone": "9876543210",
+            "category_id": 1,
+            "category_name": "Sales Executive",
+            "status": "Profile in Process",
+        }
+        def create_router(table_name):
+            if table_name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if table_name == "recruitment_categories":
+                return MockQueryBuilder(select_data=[{"category_id": 1, "name": "Sales Executive", "is_active": True}])
+            if table_name == "recruitment_leads":
+                return MockQueryBuilder(select_data=[], insert_return=[created_lead])
+            return MockQueryBuilder(insert_return=[{"activity_id": 1}])
+        self.mock_db.table.side_effect = create_router
+        res_create = self.client.post(
+            "/api/recruitment/leads",
+            json={
+                "candidate_name": "Asha Verma",
+                "phone": "9876543210",
+                "category_id": 1,
+                "status": "Profile in Process",
+            },
+            headers=self.headers,
+        )
+        self.assertEqual(res_create.status_code, 200)
+        self.assertEqual(res_create.json()["status"], "Profile in Process")
+
+        # Transition via dedicated status endpoint
+        def status_router(table_name):
+            if table_name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if table_name == "recruitment_leads":
+                return MockQueryBuilder(
+                    select_data=[{**created_lead, "status": "Lead Generated"}],
+                    update_return=[created_lead],
+                )
+            return MockQueryBuilder(insert_return=[{"activity_id": 2, "new_status": "Profile in Process"}])
+        self.mock_db.table.side_effect = status_router
+        self.mock_db.rpc.return_value = {
+            "changed": True,
+            "lead": created_lead,
+            "history_entry": {"id": 2, "new_status": "Profile in Process"},
+            "activity": {"activity_id": 2, "new_status": "Profile in Process"},
+        }
+        res_status = self.client.post(
+            "/api/recruitment/leads/21/status",
+            json={"status": "Profile in Process", "comment": "Under evaluation"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_status.status_code, 200)
+        self.assertEqual(res_status.json()["lead"]["status"], "Profile in Process")
+
+        # Edit via PATCH
+        self.mock_db.table.side_effect = status_router
+        res_patch = self.client.patch(
+            "/api/recruitment/leads/21",
+            json={"status": "Profile in Process", "status_notes": "Under evaluation"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_patch.status_code, 200)
+        self.assertEqual(res_patch.json()["status"], "Profile in Process")
+
+        # Filter listing by Profile in Process
+        captured = []
+        qb = MagicMock()
+        qb.select.return_value = qb
+        qb.eq.side_effect = lambda col, val: (captured.append((col, val)), qb)[1]
+        qb.order.return_value = qb
+        qb.range.return_value = qb
+        qb.execute.return_value = MagicMock(data=[created_lead], count=1)
+        self.mock_db.table.side_effect = lambda t: (
+            MockQueryBuilder(select_data=self.app_user_rows) if t == "app_users" else qb
+        )
+        res_filter = self.client.get(
+            "/api/recruitment/leads?status=Profile%20in%20Process",
+            headers=self.headers,
+        )
+        self.assertEqual(res_filter.status_code, 200)
+        self.assertIn(("status", "Profile in Process"), captured)
+
+
+class TestRecruitmentStatusHistory(unittest.TestCase):
+    """Test status history retrieval, mandatory comments, atomic RPC rollback, and general comments."""
+
+    JWT_SECRET = "test-status-history-jwt-secret-at-least-32-chars"
+
+    def setUp(self):
+        clear_token_cache()
+        clear_user_permission_cache()
+        self.env_patcher = patch.dict(os.environ, {"SUPABASE_JWT_SECRET": self.JWT_SECRET})
+        self.env_patcher.start()
+
+        self.app = FastAPI()
+        self.app.include_router(router, prefix="/api/recruitment")
+        self.mock_db = MagicMock()
+        self.app_user_rows = [{"email": "hr@parulchem.com", "role": "hr_&_administration", "is_active": True}]
+        self.app.dependency_overrides[get_db] = lambda: self.mock_db
+        self.client = TestClient(self.app)
+        self.headers = {"Authorization": f"Bearer {self._make_token('hr@parulchem.com')}"}
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        clear_token_cache()
+        clear_user_permission_cache()
+
+    def _make_token(self, email: str) -> str:
+        now = int(time.time())
+        return jwt.encode(
+            {"sub": f"uid-{email}", "email": email, "aud": "authenticated", "exp": now + 3600},
+            self.JWT_SECRET,
+            algorithm="HS256",
+        )
+
+    @staticmethod
+    def _make_http_error(status_code: int, code: str, message: str):
+        import requests
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.json.return_value = {"code": code, "message": message}
+        resp.text = message
+        return requests.HTTPError(message, response=resp)
+
+    def test_status_history_requires_bearer_token(self):
+        spoof = {"x-user-email": "admin@parulchem.com"}
+        self.assertEqual(
+            self.client.get("/api/recruitment/leads/1/status-history", headers=spoof).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/recruitment/leads/1/status-history/comments",
+                json={"comment": "Note"},
+                headers=spoof,
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/recruitment/leads/1/status",
+                json={"status": "Shortlisted", "comment": "Good"},
+                headers=spoof,
+            ).status_code,
+            401,
+        )
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_status_history_permissions_enforced(self, mock_perms):
+        # No recruitment permissions -> 403 on read
+        mock_perms.return_value = {"view_sales"}
+        self.assertEqual(
+            self.client.get("/api/recruitment/leads/1/status-history", headers=self.headers).status_code,
+            403,
+        )
+        # view_recruitment only -> 403 on comment & status change
+        mock_perms.return_value = {"view_recruitment"}
+        self.assertEqual(
+            self.client.post(
+                "/api/recruitment/leads/1/status-history/comments",
+                json={"comment": "Note"},
+                headers=self.headers,
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/recruitment/leads/1/status",
+                json={"status": "Shortlisted", "comment": "Good"},
+                headers=self.headers,
+            ).status_code,
+            403,
+        )
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_get_status_history_ordered_newest_first_including_initial(self, mock_perms):
+        mock_perms.return_value = {"view_recruitment"}
+        orders = []
+        history_rows = [
+            {
+                "id": 3,
+                "lead_id": 10,
+                "old_status": None,
+                "new_status": None,
+                "comment": "Follow-up call scheduled",
+                "entry_type": "general_comment",
+                "changed_by": "hr@parulchem.com",
+                "changed_at": "2026-12-24T12:00:00Z",
+            },
+            {
+                "id": 2,
+                "lead_id": 10,
+                "old_status": "Lead Generated",
+                "new_status": "Shortlisted",
+                "comment": "Strong experience",
+                "entry_type": "status_change",
+                "changed_by": "hr@parulchem.com",
+                "changed_at": "2026-12-24T11:00:00Z",
+            },
+            {
+                "id": 1,
+                "lead_id": 10,
+                "old_status": None,
+                "new_status": "Lead Generated",
+                "comment": "Candidate profile created.",
+                "entry_type": "status_change",
+                "changed_by": "admin@parulchem.com",
+                "changed_at": "2026-12-24T10:00:00Z",
+            },
+        ]
+
+        hist_qb = MagicMock()
+        hist_qb.select.return_value = hist_qb
+        hist_qb.eq.return_value = hist_qb
+        hist_qb.order.side_effect = lambda col, desc=False: (orders.append((col, desc)), hist_qb)[1]
+        hist_qb.range.return_value = hist_qb
+        hist_qb.execute.return_value = MagicMock(data=history_rows, count=3)
+
+        self.mock_db.table.side_effect = lambda t: {
+            "app_users": MockQueryBuilder(select_data=self.app_user_rows),
+            "recruitment_leads": MockQueryBuilder(select_data=[{
+                "lead_id": 10, "lead_code": "REC-0010", "candidate_name": "Kiran", "status": "Shortlisted"
+            }]),
+            "recruitment_status_history": hist_qb,
+        }[t]
+
+        res = self.client.get("/api/recruitment/leads/10/status-history", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["total"], 3)
+        self.assertEqual(body["current_status"], "Shortlisted")
+        self.assertEqual([h["id"] for h in body["history"]], [3, 2, 1])
+        self.assertIsNone(body["history"][2]["old_status"])
+        self.assertEqual(body["history"][2]["new_status"], "Lead Generated")
+        self.assertEqual(orders, [("changed_at", True), ("id", True)])
+
+        # Missing candidate -> 404
+        self.mock_db.table.side_effect = lambda t: (
+            MockQueryBuilder(select_data=self.app_user_rows) if t == "app_users" else MockQueryBuilder(select_data=[])
+        )
+        self.assertEqual(
+            self.client.get("/api/recruitment/leads/999/status-history", headers=self.headers).status_code,
+            404,
+        )
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_status_change_requires_comment_and_calls_atomic_rpc(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment"}
+        self.mock_db.table.side_effect = lambda t: (
+            MockQueryBuilder(select_data=self.app_user_rows)
+            if t == "app_users"
+            else MockQueryBuilder(select_data=[{"lead_id": 10, "status": "Lead Generated"}])
+        )
+
+        # Missing or whitespace comment -> 422 and RPC never invoked
+        for bad in [{}, {"comment": ""}, {"comment": "   "}]:
+            res = self.client.post(
+                "/api/recruitment/leads/10/status",
+                json={"status": "Shortlisted", **bad},
+                headers=self.headers,
+            )
+            self.assertEqual(res.status_code, 422)
+        self.mock_db.rpc.assert_not_called()
+
+        # Valid status change with comment delegates atomically to RPC with JWT email
+        self.mock_db.rpc.return_value = {
+            "changed": True,
+            "lead": {"lead_id": 10, "status": "Shortlisted"},
+            "history_entry": {
+                "id": 2,
+                "lead_id": 10,
+                "old_status": "Lead Generated",
+                "new_status": "Shortlisted",
+                "comment": "Passed screening",
+                "entry_type": "status_change",
+                "changed_by": "hr@parulchem.com",
+            },
+            "activity": {"activity_id": 9},
+        }
+        res_ok = self.client.post(
+            "/api/recruitment/leads/10/status",
+            json={"status": "Shortlisted", "comment": "  Passed screening  "},
+            headers={**self.headers, "x-user-email": "spoof@evil.com"},
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertTrue(res_ok.json()["changed"])
+        self.assertEqual(res_ok.json()["history_entry"]["changed_by"], "hr@parulchem.com")
+        self.mock_db.rpc.assert_called_with(
+            "change_recruitment_lead_status",
+            {
+                "p_lead_id": 10,
+                "p_new_status": "Shortlisted",
+                "p_comment": "Passed screening",
+                "p_changed_by": "hr@parulchem.com",
+                "p_follow_up_date": None,
+                "p_update_follow_up": False,
+            },
+        )
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_status_change_unchanged_no_duplicate_and_rpc_failure_rolls_back(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment"}
+        self.mock_db.table.side_effect = lambda t: (
+            MockQueryBuilder(select_data=self.app_user_rows)
+            if t == "app_users"
+            else MockQueryBuilder(select_data=[{"lead_id": 10, "status": "Shortlisted"}])
+        )
+
+        # Unchanged status -> succeeds without duplicate history entry
+        self.mock_db.rpc.return_value = {
+            "changed": False,
+            "lead": {"lead_id": 10, "status": "Shortlisted"},
+            "history_entry": None,
+            "activity": None,
+        }
+        res_same = self.client.post(
+            "/api/recruitment/leads/10/status",
+            json={"status": "Shortlisted"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_same.status_code, 200)
+        self.assertFalse(res_same.json()["changed"])
+        self.assertIsNone(res_same.json()["history_entry"])
+
+        # RPC failure (e.g. history insert failed inside DB transaction) -> 500 (no partial commit)
+        self.mock_db.rpc.side_effect = self._make_http_error(500, "XX000", "history insert failed")
+        res_fail = self.client.post(
+            "/api/recruitment/leads/10/status",
+            json={"status": "Rejected", "comment": "Not suitable"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_fail.status_code, 500)
+
+        # Missing RPC (migration not applied yet) -> 503
+        self.mock_db.rpc.side_effect = self._make_http_error(404, "PGRST202", "function missing")
+        res_503 = self.client.post(
+            "/api/recruitment/leads/10/status",
+            json={"status": "Rejected", "comment": "Not suitable"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_503.status_code, 503)
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_add_general_comment_without_status_change(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment"}
+        inserted_holder = {}
+
+        class CapturingHistoryBuilder(MockQueryBuilder):
+            def insert(self, data, *args, **kwargs):
+                inserted_holder["data"] = data
+                return super().insert(data, *args, **kwargs)
+
+        hist_qb = CapturingHistoryBuilder(insert_return=[{
+            "id": 4,
+            "lead_id": 10,
+            "old_status": None,
+            "new_status": None,
+            "comment": "Candidate asked to call Monday",
+            "entry_type": "general_comment",
+            "changed_by": "hr@parulchem.com",
+            "changed_at": "2026-12-24T13:00:00Z",
+        }])
+        self.mock_db.table.side_effect = lambda t: {
+            "app_users": MockQueryBuilder(select_data=self.app_user_rows),
+            "recruitment_leads": MockQueryBuilder(select_data=[{"lead_id": 10}]),
+            "recruitment_status_history": hist_qb,
+        }[t]
+
+        # Empty comment -> 422
+        self.assertEqual(
+            self.client.post(
+                "/api/recruitment/leads/10/status-history/comments",
+                json={"comment": "   "},
+                headers=self.headers,
+            ).status_code,
+            422,
+        )
+
+        # Valid general comment -> 201, old/new status NULL, JWT identity enforced
+        res_ok = self.client.post(
+            "/api/recruitment/leads/10/status-history/comments",
+            json={"comment": "  Candidate asked to call Monday  "},
+            headers={**self.headers, "x-user-email": "spoof@evil.com"},
+        )
+        self.assertEqual(res_ok.status_code, 201)
+        self.assertEqual(inserted_holder["data"]["entry_type"], "general_comment")
+        self.assertIsNone(inserted_holder["data"]["old_status"])
+        self.assertIsNone(inserted_holder["data"]["new_status"])
+        self.assertEqual(inserted_holder["data"]["changed_by"], "hr@parulchem.com")
+        self.assertNotIn("changed_at", inserted_holder["data"])  # DB-generated
+
+        # Mutating history via PUT/PATCH/DELETE is not exposed (405/404)
+        for method in (self.client.put, self.client.patch, self.client.delete):
+            self.assertIn(
+                method("/api/recruitment/leads/10/status-history/4", headers=self.headers).status_code,
+                (404, 405),
+            )
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_mixed_patch_status_and_fields_is_single_atomic_rpc(self, mock_perms):
+        """PATCH with both status change and scalar fields executes one atomic RPC (no partial update)."""
+        mock_perms.return_value = {"manage_recruitment"}
+        lead_qb = MockQueryBuilder(select_data=[{
+            "lead_id": 10,
+            "candidate_name": "Old Name",
+            "status": "Lead Generated",
+            "phone": "9876543210",
+        }])
+        self.mock_db.table.side_effect = lambda t: (
+            MockQueryBuilder(select_data=self.app_user_rows) if t == "app_users" else lead_qb
+        )
+        self.mock_db.rpc.return_value = {
+            "changed": True,
+            "lead": {
+                "lead_id": 10,
+                "candidate_name": "New Name",
+                "city": "Surat",
+                "status": "Shortlisted",
+                "status_notes": "Strong fit",
+            },
+            "history_entry": {"id": 5},
+            "activity": {"activity_id": 11},
+        }
+
+        res = self.client.patch(
+            "/api/recruitment/leads/10",
+            json={
+                "candidate_name": "New Name",
+                "city": "Surat",
+                "status": "Shortlisted",
+                "status_notes": "Strong fit",
+            },
+            headers=self.headers,
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["candidate_name"], "New Name")
+        self.assertEqual(res.json()["status"], "Shortlisted")
+        self.mock_db.rpc.assert_called_once_with(
+            "update_recruitment_lead_with_status",
+            {
+                "p_lead_id": 10,
+                "p_fields": {"candidate_name": "New Name", "city": "Surat"},
+                "p_new_status": "Shortlisted",
+                "p_comment": "Strong fit",
+                "p_changed_by": "hr@parulchem.com",
+            },
+        )
+        # Critical: NO separate REST UPDATE was executed
+        self.assertIsNone(lead_qb.updated_data)
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_delete_lead_returns_deleted_history_count(self, mock_perms):
+        mock_perms.return_value = {"manage_recruitment"}
+        self.mock_db.rpc.return_value = {
+            "deleted": True,
+            "lead_id": 10,
+            "lead_code": "REC-0010",
+            "candidate_name": "Test Lead",
+            "deleted_activities_count": 2,
+            "deleted_history_count": 3,
+        }
+        res = self.client.delete("/api/recruitment/leads/10", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["deleted_activities_count"], 2)
+        self.assertEqual(res.json()["deleted_history_count"], 3)
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_get_leads_batches_latest_comment_no_n_plus_one(self, mock_perms):
+        """GET /leads attaches the latest status_change or general_comment in one batched query."""
+        mock_perms.return_value = {"view_recruitment"}
+        history_calls = []
+        orders = []
+        in_args = []
+
+        leads_rows = [
+            {"lead_id": 1, "lead_code": "REC-0001", "candidate_name": "Asha", "status": "Shortlisted"},
+            {"lead_id": 2, "lead_code": "REC-0002", "candidate_name": "Vikram", "status": "Lead Generated"},
+            {"lead_id": 3, "lead_code": "REC-0003", "candidate_name": "Meera", "status": "Profile in Process"},
+        ]
+        # Ordered newest-first (changed_at DESC, id DESC)
+        history_rows = [
+            {
+                "id": 20,
+                "lead_id": 1,
+                "entry_type": "general_comment",
+                "old_status": None,
+                "new_status": None,
+                "comment": "Called candidate, confirmed interview",
+                "changed_by": "hr@parulchem.com",
+                "changed_at": "2026-12-24T12:00:00Z",
+            },
+            {
+                "id": 19,
+                "lead_id": 1,
+                "entry_type": "status_change",
+                "old_status": "Lead Generated",
+                "new_status": "Shortlisted",
+                "comment": "Strong background",
+                "changed_by": "hr@parulchem.com",
+                "changed_at": "2026-12-24T10:00:00Z",
+            },
+            {
+                "id": 15,
+                "lead_id": 2,
+                "entry_type": "status_change",
+                "old_status": None,
+                "new_status": "Lead Generated",
+                "comment": "Candidate profile created.",
+                "changed_by": "admin@parulchem.com",
+                "changed_at": "2026-12-23T09:00:00Z",
+            },
+        ]
+
+        hist_qb = MagicMock()
+        hist_qb.select.return_value = hist_qb
+        hist_qb.in_.side_effect = lambda col, vals: (in_args.append((col, list(vals))), hist_qb)[1]
+        hist_qb.order.side_effect = lambda col, desc=False: (orders.append((col, desc)), hist_qb)[1]
+        hist_qb.execute_all.return_value = MagicMock(data=history_rows, count=3)
+
+        def table_router(name):
+            if name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if name == "recruitment_leads":
+                return MockQueryBuilder(select_data=leads_rows, count=3)
+            if name == "recruitment_status_history":
+                history_calls.append(name)
+                return hist_qb
+            return MockQueryBuilder()
+
+        self.mock_db.table.side_effect = table_router
+
+        res = self.client.get("/api/recruitment/leads", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(len(history_calls), 1)
+        self.assertEqual(in_args, [("lead_id", [1, 2, 3])])
+        self.assertEqual(orders, [("changed_at", True), ("id", True)])
+
+        by_id = {lead["lead_id"]: lead["latest_comment"] for lead in body["leads"]}
+        self.assertEqual(by_id[1]["id"], 20)
+        self.assertEqual(by_id[1]["entry_type"], "general_comment")
+        self.assertEqual(by_id[2]["id"], 15)
+        self.assertEqual(by_id[2]["entry_type"], "status_change")
+        self.assertIsNone(by_id[3])
+
+    @patch("rbac_utils.get_user_permissions")
+    def test_get_leads_graceful_fallback_when_history_unavailable(self, mock_perms):
+        """GET /leads still succeeds with latest_comment=None if history table lookup fails."""
+        mock_perms.return_value = {"view_recruitment"}
+        leads_rows = [
+            {"lead_id": 1, "lead_code": "REC-0001", "candidate_name": "Asha", "status": "Shortlisted"},
+        ]
+
+        hist_qb = MagicMock()
+        hist_qb.select.return_value = hist_qb
+        hist_qb.in_.return_value = hist_qb
+        hist_qb.order.return_value = hist_qb
+        hist_qb.execute_all.side_effect = RuntimeError("relation recruitment_status_history does not exist")
+
+        def table_router(name):
+            if name == "app_users":
+                return MockQueryBuilder(select_data=self.app_user_rows)
+            if name == "recruitment_leads":
+                return MockQueryBuilder(select_data=leads_rows, count=1)
+            if name == "recruitment_status_history":
+                return hist_qb
+            return MockQueryBuilder()
+
+        self.mock_db.table.side_effect = table_router
+
+        res = self.client.get("/api/recruitment/leads", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        self.assertIsNone(res.json()["leads"][0]["latest_comment"])
 
 
 if __name__ == "__main__":

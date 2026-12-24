@@ -4,19 +4,25 @@ import { apiClient } from "./api";
 
 export type RecruitmentStatus =
   | "Lead Generated"
+  | "Profile in Process"
   | "Shortlisted"
   | "Profile on Hold"
   | "Rejected";
 
 export const ALLOWED_RECRUITMENT_STATUSES: RecruitmentStatus[] = [
   "Lead Generated",
+  "Profile in Process",
   "Shortlisted",
   "Profile on Hold",
   "Rejected",
 ];
 
-export const STATUS_COLORS: Record<RecruitmentStatus, "info" | "primary" | "warning" | "error" | "default"> = {
+export const STATUS_COLORS: Record<
+  RecruitmentStatus,
+  "info" | "secondary" | "primary" | "warning" | "error" | "default"
+> = {
   "Lead Generated": "info",
+  "Profile in Process": "secondary",
   "Shortlisted": "primary",
   "Profile on Hold": "warning",
   "Rejected": "error",
@@ -142,6 +148,7 @@ export interface RecruitmentLead {
   is_archived: boolean;
   created_at: string;
   updated_at: string;
+  latest_comment?: RecruitmentStatusHistoryEntry | null;
 }
 
 export interface RecruitmentActivity {
@@ -225,7 +232,40 @@ export interface DeleteCandidateResponse {
   lead_code: string;
   candidate_name: string;
   deleted_activities_count: number;
+  deleted_history_count?: number;
   message: string;
+}
+
+export type StatusHistoryEntryType = "status_change" | "general_comment";
+
+export interface RecruitmentStatusHistoryEntry {
+  id: number;
+  lead_id: number;
+  old_status: RecruitmentStatus | null;
+  new_status: RecruitmentStatus | null;
+  comment: string;
+  entry_type: StatusHistoryEntryType;
+  changed_by: string;
+  changed_at: string;
+}
+
+export interface RecruitmentStatusHistoryResponse {
+  lead_id: number;
+  lead_code?: string;
+  candidate_name?: string;
+  current_status?: RecruitmentStatus;
+  history: RecruitmentStatusHistoryEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ChangeCandidateStatusResponse {
+  success: boolean;
+  changed: boolean;
+  lead: RecruitmentLead;
+  history_entry?: RecruitmentStatusHistoryEntry | null;
+  activity?: RecruitmentActivity | null;
 }
 
 // ── Service ──────────────────────────────────────────────────────────────────
@@ -476,17 +516,52 @@ export const recruitmentService = {
   },
 
   /**
-   * Update candidate status.
+   * Update candidate status atomically with a mandatory comment.
    */
   updateStatus: async (
     leadId: number,
     status: RecruitmentStatus,
-    statusNotes?: string
-  ): Promise<{ success: boolean; lead: RecruitmentLead; activity?: RecruitmentActivity }> => {
-    const res = await apiClient.post(`/api/recruitment/leads/${leadId}/status`, {
-      status,
-      status_notes: statusNotes,
-    });
+    comment: string,
+    followUpDate?: string
+  ): Promise<ChangeCandidateStatusResponse> => {
+    const res = await apiClient.post<ChangeCandidateStatusResponse>(
+      `/api/recruitment/leads/${leadId}/status`,
+      {
+        status,
+        comment,
+        status_notes: comment,
+        follow_up_date: followUpDate || undefined,
+      }
+    );
+    return res.data;
+  },
+
+  /**
+   * Get candidate status change history and general comments (newest first).
+   */
+  getStatusHistory: async (
+    leadId: number,
+    limit = 50,
+    offset = 0
+  ): Promise<RecruitmentStatusHistoryResponse> => {
+    const res = await apiClient.get<RecruitmentStatusHistoryResponse>(
+      `/api/recruitment/leads/${leadId}/status-history`,
+      { params: { limit, offset } }
+    );
+    return res.data;
+  },
+
+  /**
+   * Add a general comment to a candidate's history without changing status.
+   */
+  addGeneralComment: async (
+    leadId: number,
+    comment: string
+  ): Promise<RecruitmentStatusHistoryEntry> => {
+    const res = await apiClient.post<RecruitmentStatusHistoryEntry>(
+      `/api/recruitment/leads/${leadId}/status-history/comments`,
+      { comment }
+    );
     return res.data;
   },
 };

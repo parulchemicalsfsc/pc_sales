@@ -50,6 +50,7 @@ import {
   RecruitmentQualification,
   RecruitmentStatus,
   ALLOWED_RECRUITMENT_STATUSES,
+  STATUS_COLORS,
   CreateCandidatePayload,
   UpdateCandidatePayload,
   validateGoogleDriveUrl,
@@ -1444,7 +1445,12 @@ export default function CandidateFormDialog({
 
                     <Grid item xs={12} sm={3}><Typography variant="caption" color="text.secondary">Initial Status:</Typography></Grid>
                     <Grid item xs={12} sm={9}>
-                      <Chip label={formData.status} size="small" color="primary" sx={{ fontWeight: 600 }} />
+                      <Chip
+                        label={formData.status}
+                        size="small"
+                        color={STATUS_COLORS[formData.status] || "default"}
+                        sx={{ fontWeight: 600 }}
+                      />
                       {formData.follow_up_date && (
                         <Typography variant="caption" sx={{ ml: 1.5 }}>
                           Follow-up: {formData.follow_up_date}

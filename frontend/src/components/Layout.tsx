@@ -1661,6 +1661,7 @@ export default function Layout({
         component="main"
         sx={{
           flexGrow: 1,
+          minWidth: 0,
           width: { md: `calc(100% - ${desktopDrawerWidth}px)` },
           minHeight: "100vh",
           bgcolor: theme.palette.background.default,
@@ -1675,8 +1676,10 @@ export default function Layout({
             p: location.pathname === "/chat" ? 0
               : location.pathname === "/calling-list" ? { xs: 1, sm: 1.5, md: 2 }
                 : { xs: 1.5, sm: 2.5, md: 3 },
+            width: "100%",
+            minWidth: 0,
             maxWidth: "100%",
-            overflowX: "hidden",
+            overflowX: "clip",
             height: location.pathname === "/chat" ? "calc(100vh - 64px)" : "auto",
             display: "flex",
             flexDirection: "column"

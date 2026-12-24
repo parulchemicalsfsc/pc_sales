@@ -576,8 +576,24 @@ class RecruitmentActivityCreate(BaseModel):
 
 class RecruitmentStatusChange(BaseModel):
     status: str
+    comment: Optional[str] = None
     status_notes: Optional[str] = None
     follow_up_date: Optional[str] = None
+
+
+class RecruitmentGeneralCommentCreate(BaseModel):
+    comment: str
+
+
+class RecruitmentStatusHistoryEntry(BaseModel):
+    id: Optional[int] = None
+    lead_id: int
+    old_status: Optional[str] = None
+    new_status: Optional[str] = None
+    comment: str
+    entry_type: str
+    changed_by: str
+    changed_at: Optional[str] = None
 
 
 

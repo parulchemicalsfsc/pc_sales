@@ -9,7 +9,7 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import pytz
@@ -26,6 +26,7 @@ from models import (
     RecruitmentLeadUpdate,
     RecruitmentActivityCreate,
     RecruitmentStatusChange,
+    RecruitmentGeneralCommentCreate,
 )
 from rbac_utils import get_user_permissions, verify_permission
 from supabase_db import SupabaseClient, get_db
@@ -33,7 +34,13 @@ from supabase_db import SupabaseClient, get_db
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-ALLOWED_STATUSES = {"Lead Generated", "Shortlisted", "Profile on Hold", "Rejected"}
+ALLOWED_STATUSES = {
+    "Lead Generated",
+    "Profile in Process",
+    "Shortlisted",
+    "Profile on Hold",
+    "Rejected",
+}
 ALLOWED_ACTIVITY_TYPES = {
     "Note",
     "Call",
@@ -1174,6 +1181,7 @@ def get_recruitment_follow_ups(
         resp = query.range(offset, offset + limit - 1).execute()
         leads = resp.data or []
         total = resp.count if resp.count is not None else len(leads)
+        _attach_latest_comments(db, leads)
 
         return {
             "leads": leads,
@@ -1191,6 +1199,47 @@ def get_recruitment_follow_ups(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Error fetching candidate follow-ups: {str(e)}",
         )
+
+
+def _attach_latest_comments(db: SupabaseClient, leads: List[Dict[str, Any]]) -> None:
+    """Attach the most recent recruitment_status_history entry to each lead in one batched query.
+
+    Uses changed_at DESC, id DESC ordering. Gracefully leaves latest_comment as None if the
+    history table is unavailable (for example, before its migration is applied).
+    """
+    if not leads:
+        return
+
+    for lead in leads:
+        lead["latest_comment"] = None
+
+    lead_ids = [lead["lead_id"] for lead in leads if lead.get("lead_id") is not None]
+    if not lead_ids:
+        return
+
+    try:
+        hist_resp = (
+            db.table("recruitment_status_history")
+            .select("id, lead_id, entry_type, old_status, new_status, comment, changed_by, changed_at")
+            .in_("lead_id", lead_ids)
+            .order("changed_at", desc=True)
+            .order("id", desc=True)
+            .execute_all()
+        )
+        latest_by_lead: Dict[int, Dict[str, Any]] = {}
+        for row in hist_resp.data or []:
+            if not isinstance(row, dict) or "entry_type" not in row or "comment" not in row:
+                continue
+            lid = row.get("lead_id")
+            if lid is not None and lid not in latest_by_lead:
+                latest_by_lead[lid] = row
+
+        for lead in leads:
+            lid = lead.get("lead_id")
+            if lid is not None:
+                lead["latest_comment"] = latest_by_lead.get(lid)
+    except Exception as hist_err:
+        logger.warning(f"[RECRUITMENT] Could not fetch latest status history comments: {hist_err}")
 
 
 @router.get("/leads", dependencies=[Depends(verify_permission("view_recruitment"))])
@@ -1254,6 +1303,7 @@ def get_recruitment_leads(
         )
         leads = resp.data or []
         total = resp.count if resp.count is not None else len(leads)
+        _attach_latest_comments(db, leads)
 
         return {
             "leads": leads,
@@ -1433,6 +1483,143 @@ def record_candidate_activity(
     return created_activity
 
 
+@router.get("/leads/{lead_id}/status-history", dependencies=[Depends(verify_permission("view_recruitment"))])
+def get_candidate_status_history(
+    lead_id: int,
+    limit: int = Query(50, ge=1, le=200, description="Page limit"),
+    offset: int = Query(0, ge=0, description="Page offset"),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    Retrieve status change history and general comments for a candidate,
+    ordered newest entry first.
+    Requires 'view_recruitment' permission and a valid Bearer JWT.
+    """
+    try:
+        lead_check = (
+            db.table("recruitment_leads")
+            .select("lead_id, lead_code, candidate_name, status")
+            .eq("lead_id", lead_id)
+            .execute()
+        )
+        if not lead_check.data:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Candidate lead with id {lead_id} not found",
+            )
+        candidate = lead_check.data[0]
+
+        resp = (
+            db.table("recruitment_status_history")
+            .select("*", count="exact")
+            .eq("lead_id", lead_id)
+            .order("changed_at", desc=True)
+            .order("id", desc=True)
+            .range(offset, offset + limit - 1)
+            .execute()
+        )
+        history = resp.data or []
+        total = resp.count if resp.count is not None else len(history)
+
+        return {
+            "lead_id": lead_id,
+            "lead_code": candidate.get("lead_code"),
+            "candidate_name": candidate.get("candidate_name"),
+            "current_status": candidate.get("status"),
+            "history": history,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error fetching status history for lead {lead_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error fetching candidate status history: {str(e)}",
+        )
+
+
+@router.post("/leads/{lead_id}/status-history/comments", status_code=status.HTTP_201_CREATED)
+def add_candidate_general_comment(
+    lead_id: int,
+    payload: RecruitmentGeneralCommentCreate,
+    current_user: str = Depends(verify_permission("manage_recruitment")),
+    db: SupabaseClient = Depends(get_db),
+):
+    """
+    Add a general comment to a candidate's history without changing their status.
+    Acting user ('changed_by') is derived strictly from the verified JWT.
+    Timestamp ('changed_at') is generated by PostgreSQL.
+    """
+    clean_comment = (payload.comment or "").strip()
+    if not clean_comment:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Comment text is required and cannot be empty.",
+        )
+
+    try:
+        lead_check = (
+            db.table("recruitment_leads")
+            .select("lead_id")
+            .eq("lead_id", lead_id)
+            .execute()
+        )
+        if not lead_check.data:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Candidate lead with id {lead_id} not found",
+            )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error verifying lead {lead_id} for comment: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error checking candidate lead: {str(e)}",
+        )
+
+    entry_data = {
+        "lead_id": lead_id,
+        "old_status": None,
+        "new_status": None,
+        "comment": clean_comment,
+        "entry_type": "general_comment",
+        "changed_by": current_user,  # Strictly from verified JWT
+    }
+
+    try:
+        res = db.table("recruitment_status_history").insert(entry_data).execute()
+        if not res.data:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to save comment to candidate status history",
+            )
+        return res.data[0]
+    except HTTPException:
+        raise
+    except requests.HTTPError as http_err:
+        _, code, message = _extract_postgrest_error(http_err)
+        if code == "23514" or code == "22023":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=message or "Invalid comment data.",
+            )
+        logger.error(f"[RECRUITMENT] HTTP error inserting comment for lead {lead_id}: {message}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error saving comment: {message}",
+        )
+    except Exception as e:
+        logger.error(f"[RECRUITMENT] Error inserting comment for lead {lead_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error saving comment: {str(e)}",
+        )
+
+
 @router.post("/leads/{lead_id}/status")
 def change_candidate_status(
     lead_id: int,
@@ -1441,15 +1628,18 @@ def change_candidate_status(
     db: SupabaseClient = Depends(get_db),
 ):
     """
-    Dedicated status transition endpoint for candidate leads.
-    Validates against the four permitted statuses:
+    Atomic status transition endpoint for candidate leads.
+    Validates against the five permitted statuses:
       - Lead Generated
+      - Profile in Process
       - Shortlisted
       - Profile on Hold
       - Rejected
-    Logs status transition into recruitment_activities with old_status, new_status,
-    summary, trusted logged_by identity, and timestamp.
-    Explicitly handles audit logging consistency across REST calls.
+    Requires a non-empty comment when the status actually changes.
+    Delegates to PostgreSQL RPC 'change_recruitment_lead_status' so updating the
+    candidate status, inserting into recruitment_status_history, and syncing
+    recruitment_activities execute in a single atomic transaction.
+    Does not create duplicate history entries when the status is unchanged.
     """
     try:
         existing_res = db.table("recruitment_leads").select("*").eq("lead_id", lead_id).execute()
@@ -1471,28 +1661,68 @@ def change_candidate_status(
     new_status = validate_candidate_status(payload.status)
     old_status = existing_lead.get("status", "Lead Generated")
     follow_up_date = validate_iso_date(payload.follow_up_date, "follow_up_date")
-    status_notes = payload.status_notes.strip() if payload.status_notes else None
+    has_follow_up = payload.follow_up_date is not None
 
-    # Prepare lead update
-    lead_update = {
-        "status": new_status,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    if status_notes is not None:
-        lead_update["status_notes"] = status_notes
-    if payload.follow_up_date is not None:
-        lead_update["follow_up_date"] = follow_up_date
+    raw_comment = payload.comment if payload.comment is not None else payload.status_notes
+    clean_comment = (raw_comment or "").strip()
+
+    # Enforce mandatory comment whenever the status is actually changing
+    if new_status != old_status and not clean_comment:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A comment is required when changing a candidate's status.",
+        )
 
     try:
-        upd_res = db.table("recruitment_leads").eq("lead_id", lead_id).update(lead_update).execute()
-        if not upd_res.data:
+        rpc_res = db.rpc(
+            "change_recruitment_lead_status",
+            {
+                "p_lead_id": lead_id,
+                "p_new_status": new_status,
+                "p_comment": clean_comment or "",
+                "p_changed_by": current_user,  # Strictly from verified JWT
+                "p_follow_up_date": follow_up_date,
+                "p_update_follow_up": has_follow_up,
+            },
+        )
+        if isinstance(rpc_res, list):
+            rpc_res = rpc_res[0] if rpc_res else None
+        if not rpc_res:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Failed to update status for candidate lead {lead_id}",
             )
-        updated_lead = upd_res.data[0]
     except HTTPException:
         raise
+    except requests.HTTPError as http_err:
+        _, code, message = _extract_postgrest_error(http_err)
+        if code == "P0002":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Candidate lead with id {lead_id} not found.",
+            )
+        if code in ("22023", "23514"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=message or "Invalid status change request.",
+            )
+        if code == "PGRST202":
+            logger.error(
+                "[RECRUITMENT] RPC 'change_recruitment_lead_status' not found. "
+                "Apply add_recruitment_status_history.sql migration."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Atomic status history database function is not installed yet. "
+                    "Apply the add_recruitment_status_history.sql migration first."
+                ),
+            )
+        logger.error(f"[RECRUITMENT] HTTP error updating status for lead {lead_id}: {message}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database error updating candidate status: {message}",
+        )
     except Exception as e:
         logger.error(f"[RECRUITMENT] Database error updating status for lead {lead_id}: {e}")
         raise HTTPException(
@@ -1500,40 +1730,16 @@ def change_candidate_status(
             detail=f"Database error updating candidate status: {str(e)}",
         )
 
-    # Record status transition in recruitment_activities
-    activity_data = {
-        "lead_id": lead_id,
-        "activity_type": "Status Change",
-        "old_status": old_status,
-        "new_status": new_status,
-        "summary": f"Status changed from {old_status} to {new_status}",
-        "details": status_notes,
-        "follow_up_date": follow_up_date,
-        "logged_by": current_user,  # Derived strictly from trusted auth context
-        "is_auto": False,
-    }
-
-    activity_logged = True
-    activity_record = None
-    activity_error = None
-    try:
-        act_res = db.table("recruitment_activities").insert(activity_data).execute()
-        if act_res.data:
-            activity_record = act_res.data[0]
-    except Exception as act_err:
-        activity_logged = False
-        activity_error = str(act_err)
-        logger.error(
-            f"[RECRUITMENT] Lead {lead_id} status updated to '{new_status}', "
-            f"but failed to insert activity audit entry: {act_err}"
-        )
-
+    changed = bool(rpc_res.get("changed", False))
+    activity_record = rpc_res.get("activity")
     return {
         "success": True,
-        "lead": updated_lead,
-        "activity_logged": activity_logged,
+        "changed": changed,
+        "lead": rpc_res.get("lead", existing_lead),
+        "history_entry": rpc_res.get("history_entry"),
+        "activity_logged": bool(activity_record),
         "activity": activity_record,
-        "activity_error": activity_error,
+        "activity_error": None,
     }
 
 
@@ -1792,6 +1998,92 @@ def update_recruitment_lead(
         if field in update_payload:
             update_data[field] = update_payload[field]
 
+    old_status = existing_lead.get("status")
+    status_change_target: Optional[str] = None
+    status_change_comment: Optional[str] = None
+    if "status" in update_data:
+        requested_status = update_data.pop("status")
+        if requested_status != old_status:
+            clean_comment = (update_data.get("status_notes") or "").strip()
+            if not clean_comment:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="A comment (status_notes) is required when changing a candidate's status.",
+                )
+            status_change_target = requested_status
+            status_change_comment = clean_comment
+
+    # Execute status change + any accompanying scalar updates atomically in ONE RPC
+    if status_change_target is not None:
+        other_fields = {k: v for k, v in update_data.items() if k != "status_notes"}
+        try:
+            if other_fields:
+                rpc_res = db.rpc(
+                    "update_recruitment_lead_with_status",
+                    {
+                        "p_lead_id": lead_id,
+                        "p_fields": other_fields,
+                        "p_new_status": status_change_target,
+                        "p_comment": status_change_comment or "",
+                        "p_changed_by": current_user,
+                    },
+                )
+            else:
+                rpc_res = db.rpc(
+                    "change_recruitment_lead_status",
+                    {
+                        "p_lead_id": lead_id,
+                        "p_new_status": status_change_target,
+                        "p_comment": status_change_comment or "",
+                        "p_changed_by": current_user,
+                        "p_follow_up_date": update_data.get("follow_up_date"),
+                        "p_update_follow_up": "follow_up_date" in update_data,
+                    },
+                )
+            if isinstance(rpc_res, list):
+                rpc_res = rpc_res[0] if rpc_res else None
+            if not rpc_res or not rpc_res.get("lead"):
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to update candidate lead {lead_id}",
+                )
+            return rpc_res["lead"]
+        except HTTPException:
+            raise
+        except requests.HTTPError as http_err:
+            _, code, message = _extract_postgrest_error(http_err)
+            if code == "P0002":
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Candidate lead with id {lead_id} not found.",
+                )
+            if code in ("22023", "23514"):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=message or "Invalid status change request.",
+                )
+            if code == "PGRST202":
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=(
+                        "Atomic status history database function is not installed yet. "
+                        "Apply the add_recruitment_status_history.sql migration first."
+                    ),
+                )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Database error updating candidate status: {message}",
+            )
+        except Exception as e:
+            logger.error(f"[RECRUITMENT] Error atomically updating lead {lead_id}: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Database error updating candidate lead: {str(e)}",
+            )
+
+    if not update_data:
+        return existing_lead
+
     update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
 
     try:
@@ -1810,27 +2102,6 @@ def update_recruitment_lead(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Database error updating candidate lead: {str(e)}",
         )
-
-    # If status changed, log status change activity
-    old_status = existing_lead.get("status")
-    new_status = updated_lead.get("status")
-    if "status" in update_data and old_status != new_status:
-        try:
-            activity_data = {
-                "lead_id": lead_id,
-                "activity_type": "Status Change",
-                "old_status": old_status,
-                "new_status": new_status,
-                "summary": f"Status changed from {old_status} to {new_status}",
-                "details": update_data.get("status_notes"),
-                "logged_by": current_user,
-                "is_auto": True,
-            }
-            db.table("recruitment_activities").insert(activity_data).execute()
-        except Exception as act_err:
-            logger.warning(
-                f"[RECRUITMENT] Updated lead {lead_id} status but failed to log activity: {act_err}"
-            )
 
     return updated_lead
 
@@ -1865,10 +2136,12 @@ def delete_recruitment_lead(
         lead_code = rpc_res.get("lead_code", "")
         candidate_name = rpc_res.get("candidate_name", "")
         deleted_activities = rpc_res.get("deleted_activities_count", 0)
+        deleted_history = rpc_res.get("deleted_history_count", 0)
         logger.info(
             f"[RECRUITMENT] Candidate {lead_id} ({lead_code}, '{candidate_name}') "
             f"permanently deleted by {current_user} "
-            f"(removed {deleted_activities} activity record(s))"
+            f"(removed {deleted_activities} activity record(s), "
+            f"{deleted_history} status history record(s))"
         )
         return {
             "deleted": True,
@@ -1876,6 +2149,7 @@ def delete_recruitment_lead(
             "lead_code": lead_code,
             "candidate_name": candidate_name,
             "deleted_activities_count": deleted_activities,
+            "deleted_history_count": deleted_history,
             "message": f"Candidate '{candidate_name}' ({lead_code}) permanently deleted.",
         }
     except HTTPException:
