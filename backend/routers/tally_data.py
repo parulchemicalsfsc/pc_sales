@@ -16,11 +16,11 @@ Authentication:
 import hmac
 import os
 import re
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from supabase_db import SupabaseClient, get_db
 from rbac_utils import verify_permission
@@ -78,6 +78,76 @@ class CleanupRequest(BaseModel):
     company_name:       Optional[str] = None  # scopes cleanup to this company only
 
 
+class CustomerLedgerPayload(BaseModel):
+    customer_name: str = Field(min_length=1)
+    customer_group: Optional[str] = None
+    books_beginning_date: date
+    opening_balance: float = Field(allow_inf_nan=False)
+    tally_closing_balance: float = Field(allow_inf_nan=False)
+    balance_as_of: date
+
+
+class LedgerBalancesRequest(BaseModel):
+    company_name: str = Field(min_length=1)
+    ledgers: List[CustomerLedgerPayload]
+
+
+@router.post("/ledger-balances")
+def save_ledger_balances(
+    payload: LedgerBalancesRequest,
+    db: SupabaseClient = Depends(get_db),
+    _: None = Depends(_verify_api_key),
+):
+    company = payload.company_name.strip()
+    names = [row.customer_name for row in payload.ledgers]
+    if not company or not names or len(set(names)) != len(names):
+        raise HTTPException(status_code=422, detail="Company and unique customer ledgers are required.")
+    if any(not row.customer_name.strip() or row.balance_as_of < row.books_beginning_date for row in payload.ledgers):
+        raise HTTPException(status_code=422, detail="Invalid customer name or ledger dates.")
+    rows = [
+        {
+            "customer_name": row.customer_name,
+            "customer_group": row.customer_group,
+            "books_beginning_date": row.books_beginning_date.isoformat(),
+            "opening_balance": row.opening_balance,
+            "tally_closing_balance": row.tally_closing_balance,
+            "balance_as_of": row.balance_as_of.isoformat(),
+        }
+        for row in payload.ledgers
+    ]
+    try:
+        saved = db.rpc("replace_tally_customer_ledgers", {"p_company": company, "p_ledgers": rows})
+        return {"saved": saved}
+    except Exception as exc:
+        print(f"[tally_data] ledger balance sync error: {exc}")
+        raise HTTPException(status_code=500, detail="Customer balance sync failed.")
+
+
+@router.get("/customer-ledger")
+def get_customer_ledger(
+    company: str = Query(..., min_length=1),
+    customer: str = Query(..., min_length=1),
+    db: SupabaseClient = Depends(get_db),
+    user_email: str = Depends(verify_permission("view_tally_data")),
+):
+    """Return one customer's complete, company-scoped statement."""
+    ledger = db.table("tally_customer_ledgers").select("*").eq("company_name", company).eq("customer_name", customer).execute().data or []
+    vouchers = []
+    offset = 0
+    while True:
+        page = (
+            db.table("tally_vouchers").select("*")
+            .eq("company_name", company).eq("customer_name", customer)
+            .eq("is_deleted", False).order("date").order("id")
+            .range(offset, offset + _AUDIT_PAGE_SIZE - 1).execute().data or []
+        )
+        vouchers.extend(page)
+        if len(page) < _AUDIT_PAGE_SIZE:
+            break
+        offset += _AUDIT_PAGE_SIZE
+    return {"ledger": ledger[0] if ledger else None, "vouchers": vouchers}
+
+
 # ─── Health / Ping endpoint ──────────────────────────────────────────────────
 
 @router.get("/ping")
@@ -110,7 +180,7 @@ def audit_vouchers(
             )
             if company:
                 q = q.eq("company_name", company)
-            q = q.range(offset, offset + _AUDIT_PAGE_SIZE - 1)
+            q = q.order("company_name").order("voucher_id").range(offset, offset + _AUDIT_PAGE_SIZE - 1)
             res = q.execute()
             page = res.data or []
             all_rows.extend(page)
@@ -239,6 +309,7 @@ def reconcile_cleanup(
                 .select("voucher_id")
                 .eq("is_deleted", False)
                 .eq("company_name", company)
+                .order("voucher_id")
                 .range(offset, offset + _AUDIT_PAGE_SIZE - 1)
                 .execute()
             )
@@ -265,10 +336,14 @@ def reconcile_cleanup(
         _CLEANUP_BATCH = 50
         for i in range(0, len(stale_ids), _CLEANUP_BATCH):
             batch = stale_ids[i:i + _CLEANUP_BATCH]
-            db.table("tally_vouchers").update({
-                "is_deleted": True,
-                "deleted_at": deleted_at,
-            }).eq("company_name", company).in_("voucher_id", batch).execute()
+            (
+                db.table("tally_vouchers")
+                .eq("company_name", company)
+                .eq("is_deleted", False)
+                .in_("voucher_id", batch)
+                .update({"is_deleted": True, "deleted_at": deleted_at})
+                .execute()
+            )
 
         return {
             "soft_deleted": len(stale_ids),
@@ -411,7 +486,7 @@ def get_filter_options(
                 db.table("tally_vouchers")
                 .select("company_name")
                 .eq("is_deleted", False)
-                .range(offset, offset + page_size - 1)
+                .order("id").range(offset, offset + page_size - 1)
                 .execute()
             )
             rows = co_res.data or []
@@ -423,7 +498,6 @@ def get_filter_options(
                 break
             offset += page_size
 
-        companies = sorted(companies_set)
 
         types_set = set()
         custs_set = set()
@@ -436,7 +510,7 @@ def get_filter_options(
             )
             if company:
                 q = q.eq("company_name", company.strip())
-            res = q.range(offset, offset + page_size - 1).execute()
+            res = q.order("id").range(offset, offset + page_size - 1).execute()
             rows = res.data or []
             for r in rows:
                 vt = r.get("voucher_type")
@@ -449,7 +523,22 @@ def get_filter_options(
                 break
             offset += page_size
 
-        return {"voucher_types": sorted(types_set), "customers": sorted(custs_set), "companies": companies}
+        offset = 0
+        while True:
+            rows = (
+                db.table("tally_customer_ledgers").select("company_name,customer_name")
+                .order("company_name").order("customer_name")
+                .range(offset, offset + page_size - 1).execute().data or []
+            )
+            for row in rows:
+                companies_set.add(row["company_name"])
+                if not company or row["company_name"] == company:
+                    custs_set.add(row["customer_name"])
+            if len(rows) < page_size:
+                break
+            offset += page_size
+
+        return {"voucher_types": sorted(types_set), "customers": sorted(custs_set), "companies": sorted(companies_set)}
     except Exception as e:
         print(f"[tally_data] filter_options error: {e}")
         return {"voucher_types": [], "customers": [], "companies": []}
